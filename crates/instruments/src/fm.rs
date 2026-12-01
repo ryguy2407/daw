@@ -20,6 +20,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
     description: "Two-operator FM: whistles, twangy guitars, bells",
     create: |sr| Box::new(Fm::new(sr)),
     presets: PRESETS,
+    uses_input: false,
 };
 
 const MAX_VOICES: usize = 8;

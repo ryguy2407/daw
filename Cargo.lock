@@ -3144,6 +3144,7 @@ version = "0.1.0"
 dependencies = [
  "assert_no_alloc",
  "clap",
+ "dsp",
  "engine",
  "hound",
  "instruments",

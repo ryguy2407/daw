@@ -13,6 +13,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
     description: "Two detuned oscillators into a resonant low-pass filter",
     create: |sr| Box::new(Subtractive::new(sr)),
     presets: PRESETS,
+    uses_input: false,
 };
 
 const MAX_VOICES: usize = 8;

@@ -505,6 +505,13 @@ impl DawApp {
         if let Some(choice) = new_preset {
             self.select_preset(choice);
         }
+        if self.instrument.uses_input {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "This instrument shapes audio input (a mic). Live input isn't wired up yet, \
+                 so it's silent here; use `render --input` for now.",
+            );
+        }
         self.save_row(ui);
         for msg in &self.preset_messages {
             ui.weak(msg);

@@ -63,10 +63,12 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 4 in progress: FM synth done, vocoder next)
+### Current state (milestone 4 in progress: FM synth done; vocoder step 1 of 3 done)
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
   at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
-  `Svf` (Cytomic TPT `lowpass` + unity-peak `bandpass`), `Smoother` (exp, `set_time`), `Glide` (linear,
+  `Svf` (Cytomic TPT `lowpass` + unity-peak `bandpass`; `tick(x, &SvfCoeffs)` for fixed filters; state flushed
+  to 0 below 1e-15 — denormals made the always-running vocoder bank 15x slower), `EnvFollower`, `Bitcrusher`
+  (bits + sample-and-hold rate), `BlepOsc` also does `Waveform::Pulse(width)` (DC-centred), `Smoother` (exp, `set_time`), `Glide` (linear,
   arrives exactly on time: portamento), `FmOperator` (phase-mod sine + averaged feedback), `Noise` (xorshift
   white), `DcBlocker` (10 Hz one-pole HP; FM at integer ratios makes DC), `midi_to_hz`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`),
@@ -81,7 +83,12 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   `fm` ("FM Western"): 2-op FM (ratio, index + index env whose attack follows amp attack so stolen voices
   don't click, mod feedback), octave, pitch-bend env, glide, shared LFO → delayed vibrato + tremolo, breath
   (noise → band-pass at pitch), DC blocker on the mix. Presets: Whistle, Baritone Twang, Tremolo Twang,
-  Mission Bell, Desert Harmonica. `common.rs`: `p()` ParamDef shorthand, `db_to_gain`, `pick_voice`
+  Mission Bell, Desert Harmonica. `vocoder` ("8-bit Vocoder", `uses_input`): voice → 8/16/24 log-spaced
+  bands (2 cascaded band-passes each, 120 Hz–7 kHz) → `EnvFollower`s scale the same bands of a poly pulse/saw
+  carrier (+ noise for sibilants, following the loudest note's envelope) → DC blocker → `Bitcrusher`; formant
+  shift moves carrier bands. Plan: step 2 pitch-follow mode (carrier follows sung pitch, quantised), step 3
+  live mic input in the app. `InstrumentInfo.uses_input` makes the CLI demand `--input` and the app show a
+  hint. `common.rs`: `p()` ParamDef shorthand, `db_to_gain`, `pick_voice`
   (same note → free → quietest releasing → oldest), shared by all instruments.
   Factory presets live in code; user presets are JSON files (see app `presets.rs`).
 - `app` (binary `daw`): `audio.rs` wraps cpal (`AudioOutput::start(device, make_host)`); lists devices with the host
@@ -95,7 +102,8 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   [--input file.wav] [--transpose n]` (`--input` = mono audio_in via `Host::process_with_input`, resampled by
   `input.rs`, padded to full length; demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
   timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
-  "ends silent" check), `render demo-midi --out x.mid`, `render list`,
+  "ends silent" check), `render demo-midi --out x.mid`, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
+  with known pitches, plus `v.mid` chords; `voice.rs`), `render list`,
   `render check file.wav`; writes 32-bit float
   WAV, reads it back, checks silence/NaN/clipping/DC/clicks (`clicks.rs`: second-difference spikes 4x sharper than
   anything within ±50 ms, so saw/square edges pass); exits 1 on failure. Render loop runs under

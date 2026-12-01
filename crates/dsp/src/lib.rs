@@ -4,8 +4,10 @@
 
 pub mod adsr;
 pub mod blep;
+pub mod crush;
 pub mod dc;
 pub mod fm;
+pub mod follower;
 pub mod glide;
 pub mod noise;
 pub mod osc;
@@ -14,13 +16,15 @@ pub mod svf;
 
 pub use adsr::Adsr;
 pub use blep::{BlepOsc, Waveform};
+pub use crush::Bitcrusher;
 pub use dc::DcBlocker;
 pub use fm::FmOperator;
+pub use follower::EnvFollower;
 pub use glide::Glide;
 pub use noise::Noise;
 pub use osc::SineOsc;
 pub use smooth::Smoother;
-pub use svf::Svf;
+pub use svf::{Svf, SvfCoeffs};
 
 /// MIDI note number to frequency in Hz (A4 = note 69 = 440 Hz; 12 notes per octave).
 #[inline]

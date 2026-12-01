@@ -1,8 +1,11 @@
 /// Waveforms for [`BlepOsc`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Waveform {
     Saw,
     Square,
+    /// Pulse with the given width (fraction of the cycle spent "up", 0.01..0.99).
+    /// 0.5 = square; 0.125 and 0.25 are the thin, nasal NES/Game Boy sounds.
+    Pulse(f32),
 }
 
 /// Band-limited saw/square oscillator using PolyBLEP.
@@ -42,14 +45,22 @@ impl BlepOsc {
         let t = self.phase;
         let out = match wave {
             Waveform::Saw => (2.0 * t - 1.0) - poly_blep(t, dt),
-            Waveform::Square => {
-                let naive = if t < 0.5 { 1.0 } else { -1.0 };
-                naive + poly_blep(t, dt) - poly_blep((t + 0.5).fract(), dt)
-            }
+            Waveform::Square => pulse(t, dt, 0.5),
+            Waveform::Pulse(width) => pulse(t, dt, width.clamp(0.01, 0.99)),
         };
         self.phase = (self.phase + dt).fract();
         out
     }
+}
+
+/// Pulse wave: +1 for the first `w` of the cycle, -1 for the rest, with both edges
+/// smoothed. A thin pulse spends most of its time at -1, so its average isn't 0 (DC
+/// offset); subtracting that average (2w - 1) centres it.
+#[inline]
+fn pulse(t: f32, dt: f32, w: f32) -> f32 {
+    let naive = if t < w { 1.0 } else { -1.0 };
+    let falling = if t >= w { t - w } else { t - w + 1.0 }; // phase since the falling edge
+    naive + poly_blep(t, dt) - poly_blep(falling, dt) - (2.0 * w - 1.0)
 }
 
 /// The PolyBLEP correction: a small polynomial applied to the samples just before
@@ -72,6 +83,27 @@ fn poly_blep(t: f32, dt: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pulse_is_centred_and_matches_square_at_half() {
+        let sr = 48_000.0;
+        for w in [0.125, 0.25, 0.5] {
+            let mut osc = BlepOsc::new(sr);
+            let x: Vec<f32> = (0..48_000)
+                .map(|_| osc.tick(200.0, Waveform::Pulse(w)))
+                .collect();
+            let mean = x.iter().sum::<f32>() / x.len() as f32;
+            assert!(mean.abs() < 0.01, "width {w}: mean {mean}");
+        }
+        let (mut a, mut b) = (BlepOsc::new(sr), BlepOsc::new(sr));
+        for _ in 0..1000 {
+            let (x, y) = (
+                a.tick(330.0, Waveform::Square),
+                b.tick(330.0, Waveform::Pulse(0.5)),
+            );
+            assert!((x - y).abs() < 1e-5);
+        }
+    }
 
     fn upward_crossings(wave: Waveform, freq: f32, sr: f32) -> usize {
         let mut osc = BlepOsc::new(sr);

@@ -8,6 +8,7 @@ use engine::{Instrument, Preset};
 mod common;
 mod fm;
 mod subtractive;
+mod vocoder;
 
 /// Everything the app and render CLI need to know to offer an instrument.
 pub struct InstrumentInfo {
@@ -20,10 +21,12 @@ pub struct InstrumentInfo {
     /// need to know which. Call this off the audio thread (it allocates).
     pub create: fn(sample_rate: f32) -> Box<dyn Instrument>,
     pub presets: &'static [Preset],
+    /// Needs audio input (mic, or `render --input`) to make sound, e.g. a vocoder.
+    pub uses_input: bool,
 }
 
 /// The registry: every built-in instrument.
-pub static INSTRUMENTS: &[InstrumentInfo] = &[subtractive::INFO, fm::INFO];
+pub static INSTRUMENTS: &[InstrumentInfo] = &[subtractive::INFO, fm::INFO, vocoder::INFO];
 
 pub fn find(id: &str) -> Option<&'static InstrumentInfo> {
     INSTRUMENTS.iter().find(|i| i.id == id)

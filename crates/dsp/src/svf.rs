@@ -48,19 +48,62 @@ impl Svf {
         resonance: f32,
         sample_rate: f32,
     ) -> (f32, f32, f32) {
-        let fc = cutoff.clamp(10.0, sample_rate * 0.45);
-        let g = (PI * fc / sample_rate).tan();
         let k = 2.0 - 1.95 * resonance.clamp(0.0, 1.0); // damping; lower = more resonance
+        let c = SvfCoeffs::new(cutoff, k, sample_rate);
+        let (low, band) = self.tick(input, &c);
+        (low, band, k)
+    }
+
+    /// Process one sample with precomputed coefficients (for fixed filters, e.g. a
+    /// vocoder's filter bank: skips the `tan` per sample). Returns (low-pass, band-pass).
+    #[inline]
+    pub fn tick(&mut self, input: f32, c: &SvfCoeffs) -> (f32, f32) {
+        let v3 = input - self.ic2eq;
+        let v1 = c.a1 * self.ic1eq + c.a2 * v3;
+        let v2 = self.ic2eq + c.a2 * self.ic1eq + c.a3 * v3;
+        self.ic1eq = flush(2.0 * v1 - self.ic1eq);
+        self.ic2eq = flush(2.0 * v2 - self.ic2eq);
+        (v2, v1)
+    }
+}
+
+/// Replace vanishingly small values with exact zero. When a filter is fed silence its
+/// state decays towards zero forever, eventually into "denormal" floats (below ~1e-38),
+/// which many CPUs process up to 100x slower. A filter bank that runs all the time,
+/// like a vocoder's, would then crawl in every quiet moment.
+#[inline]
+fn flush(x: f32) -> f32 {
+    if x.abs() < 1e-15 { 0.0 } else { x }
+}
+
+/// Precomputed [`Svf`] coefficients for a fixed frequency and damping.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SvfCoeffs {
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    /// Damping (1/Q). Multiply the band-pass output by this for 0 dB at the centre.
+    pub k: f32,
+}
+
+impl SvfCoeffs {
+    /// `k` is the damping: 1/Q, where Q is how narrow the band is (higher Q = narrower).
+    pub fn new(freq: f32, k: f32, sample_rate: f32) -> Self {
+        let fc = freq.clamp(10.0, sample_rate * 0.45);
+        let g = (PI * fc / sample_rate).tan();
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
-        let a3 = g * a2;
+        Self {
+            a1,
+            a2,
+            a3: g * a2,
+            k,
+        }
+    }
 
-        let v3 = input - self.ic2eq;
-        let v1 = a1 * self.ic1eq + a2 * v3;
-        let v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3;
-        self.ic1eq = 2.0 * v1 - self.ic1eq;
-        self.ic2eq = 2.0 * v2 - self.ic2eq;
-        (v2, v1, k)
+    /// Damping for a band-pass `octaves` wide (between its -3 dB points).
+    pub fn k_for_bandwidth(octaves: f32) -> f32 {
+        2.0 * (std::f32::consts::LN_2 / 2.0 * octaves).sinh()
     }
 }
 
@@ -99,6 +142,17 @@ mod tests {
         };
         assert!(gain(1000.0).abs() < 0.5, "centre {}", gain(1000.0));
         assert!(gain(250.0) < -9.0 && gain(4000.0) < -9.0);
+    }
+
+    #[test]
+    fn settles_to_exact_zero_in_silence() {
+        let mut f = Svf::new();
+        let c = SvfCoeffs::new(1000.0, 0.2, 48_000.0);
+        f.tick(1.0, &c);
+        for _ in 0..480_000 {
+            f.tick(0.0, &c);
+        }
+        assert_eq!(f.tick(0.0, &c), (0.0, 0.0));
     }
 
     #[test]

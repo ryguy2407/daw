@@ -10,6 +10,7 @@ name = "render"
 path = "src/main.rs"
 
 [dependencies]
+dsp.workspace = true
 engine.workspace = true
 instruments.workspace = true
 hound.workspace = true

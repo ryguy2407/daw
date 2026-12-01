@@ -4,7 +4,8 @@
 //!     cargo run -p render-cli -- instrument subtractive --preset "Fat Bass" --out bass.wav
 //!     cargo run -p render-cli -- instrument subtractive --midi riff.mid --out riff.wav
 //!     cargo run -p render-cli -- demo-midi --out demo.mid
-//!     cargo run -p render-cli -- instrument vocoder --input voice.wav --out robot.wav
+//!     cargo run -p render-cli -- test-voice --out voice.wav     (also writes voice.mid)
+//!     cargo run -p render-cli -- instrument vocoder --input voice.wav --midi voice.mid --out robot.wav
 //!     cargo run -p render-cli -- list
 //!     cargo run -p render-cli -- check some.wav
 
@@ -13,6 +14,7 @@ mod clicks;
 mod input;
 mod pattern;
 mod song;
+mod voice;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -105,6 +107,15 @@ enum Command {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Write a synthetic test voice (sung and spoken syllables) as a WAV, plus a .mid
+    /// next to it with chords to play under it. For testing vocoders.
+    TestVoice {
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Output .wav file.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// List instruments, their parameters and presets.
     List,
     /// Analyse an existing WAV file with the same automatic checks.
@@ -153,6 +164,7 @@ fn main() -> ExitCode {
             transpose,
             out,
         } => write_demo_midi(tempo, transpose, &out),
+        Command::TestVoice { sample_rate, out } => write_test_voice(sample_rate, &out),
         Command::List => {
             list();
             Ok(true)
@@ -247,6 +259,22 @@ fn load_song(midi: Option<&Path>, transpose: i32, tempo: Option<f64>) -> Result<
     Ok(song)
 }
 
+fn write_test_voice(sample_rate: u32, out: &Path) -> Result<bool, String> {
+    let (audio, chords) = voice::generate(sample_rate);
+    write_wav(out, &audio, sample_rate)?;
+    let midi = out.with_extension("mid");
+    // At 60 BPM one beat is one second, so the chords' times (in seconds) carry over.
+    std::fs::write(&midi, song::pattern_to_midi(&chords, 60.0))
+        .map_err(|e| format!("{}: {e}", midi.display()))?;
+    println!(
+        "Wrote {} ({} s test voice) and {} (chords to play under it)",
+        out.display(),
+        voice::SECONDS,
+        midi.display()
+    );
+    check_file(out, true)
+}
+
 /// Read a WAV for `--input`: mono, at the render's sample rate.
 fn load_input(path: &Path, sample_rate: u32) -> Result<Vec<f32>, String> {
     let (samples, file_rate, channels) = read_wav(path)?;
@@ -304,6 +332,12 @@ fn render_instrument(
         let ids: Vec<_> = INSTRUMENTS.iter().map(|i| i.id).collect();
         format!("unknown instrument '{id}'. Available: {}", ids.join(", "))
     })?;
+    if info.uses_input && opts.input.is_empty() {
+        return Err(format!(
+            "'{id}' needs audio input: add --input voice.wav \
+             (`render test-voice --out voice.wav` makes one, plus voice.mid to play under it)"
+        ));
+    }
 
     if preset.is_some_and(|p| p.eq_ignore_ascii_case("all")) {
         let mut all_ok = true;
@@ -450,10 +484,15 @@ fn list() {
     for info in INSTRUMENTS {
         let inst = (info.create)(48_000.0);
         println!(
-            "{}  ({}, {} voices)\n  {}",
+            "{}  ({}, {} voices{})\n  {}",
             info.id,
             info.name,
             inst.max_voices(),
+            if info.uses_input {
+                ", needs --input"
+            } else {
+                ""
+            },
             info.description
         );
         println!("  Parameters:");

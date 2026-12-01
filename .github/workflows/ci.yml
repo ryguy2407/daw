@@ -56,6 +56,12 @@ jobs:
       - name: Render the MIDI file (with the tone as audio input) and check it
         run: cargo run -p render-cli -- instrument subtractive --preset Pluck --midi renders/demo.mid --input renders/tone-${{ runner.os }}.wav --out renders/demo-${{ runner.os }}.wav
 
+      # Vocoder: synthetic voice + matching chords, through the 8-bit vocoder.
+      - name: Write test voice
+        run: cargo run -p render-cli -- test-voice --out renders/voice.wav
+      - name: Render the vocoder and check it
+        run: cargo run -p render-cli -- instrument vocoder --preset "8-Bit Robot" --input renders/voice.wav --midi renders/voice.mid --out renders/vocoder-${{ runner.os }}.wav
+
       - uses: actions/upload-artifact@v7
         with:
           name: renders-${{ runner.os }}

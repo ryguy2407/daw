@@ -66,6 +66,8 @@ cargo run -p render-cli -- list                                  # instruments, 
 cargo run --release -p render-cli -- instrument subtractive --preset all --out renders/subtractive
 cargo run --release -p render-cli -- instrument subtractive --preset Pluck --midi riff.mid --out renders/riff.wav
 cargo run -p render-cli -- demo-midi --out renders/demo.mid          # the demo pattern as a .mid
+cargo run -p render-cli -- test-voice --out renders/voice.wav        # synthetic voice + voice.mid chords
+cargo run --release -p render-cli -- instrument vocoder --preset all --input renders/voice.wav --midi renders/voice.mid --out renders/vocoder
 cargo run --release -p render-cli -- instrument <id> --input voice.wav --out renders/robot.wav  # WAV as "mic" input
 cargo run -p render-cli -- check renders/tone.wav
 cargo run -p app --example list_devices   # diagnose audio devices
