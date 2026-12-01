@@ -20,6 +20,8 @@ pub struct Report {
     /// RMS of the final 100 ms, when the render is expected to end in silence
     /// (catches stuck notes and releases that never finish).
     pub tail_rms: Option<f32>,
+    /// Times (seconds) of clicks found by [`crate::clicks::detect`], when checked.
+    pub clicks: Option<Vec<f64>>,
 }
 
 /// Convert a linear amplitude to decibels relative to full scale (1.0 = 0 dBFS).
@@ -70,6 +72,15 @@ impl Report {
             non_finite,
             clipped,
             tail_rms: None,
+            clicks: None,
+        }
+    }
+
+    /// Add the click check.
+    pub fn with_clicks(self, samples: &[f32], channels: usize, sample_rate: u32) -> Self {
+        Self {
+            clicks: Some(crate::clicks::detect(samples, channels, sample_rate)),
+            ..self
         }
     }
 
@@ -107,6 +118,18 @@ impl Report {
                 to_dbfs(tail) < SILENCE_DBFS,
                 format!("last 100 ms RMS {:.1} dBFS", to_dbfs(tail)),
             ));
+        }
+        if let Some(clicks) = &self.clicks {
+            let detail = match clicks.len() {
+                0 => "none found".to_string(),
+                n => {
+                    let first: Vec<String> =
+                        clicks.iter().take(5).map(|t| format!("{t:.3} s")).collect();
+                    let more = if n > 5 { ", …" } else { "" };
+                    format!("{n} found, at {}{more}", first.join(", "))
+                }
+            };
+            checks.push(("no clicks", clicks.is_empty(), detail));
         }
         checks
     }

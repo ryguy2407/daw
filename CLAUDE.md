@@ -88,7 +88,8 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
   "ends silent" check), `render demo-midi --out x.mid`, `render list`,
   `render check file.wav`; writes 32-bit float
-  WAV, reads it back, checks silence/NaN/clipping/DC; exits 1 on failure. Render loop runs under
+  WAV, reads it back, checks silence/NaN/clipping/DC/clicks (`clicks.rs`: second-difference spikes 4x sharper than
+  anything within ±50 ms, so saw/square edges pass); exits 1 on failure. Render loop runs under
   `assert_no_alloc` in debug builds (CI runs it on all three OSes).
 - Using cpal 0.18: device name is `device.to_string()`, ids via `device.id()`, errors are `cpal::Error` with `.kind()`.
 - WSL audio needs `libasound2-plugins` + `~/.asoundrc` routing default→pulse (see README).

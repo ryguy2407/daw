@@ -8,6 +8,7 @@
 //!     cargo run -p render-cli -- check some.wav
 
 mod analysis;
+mod clicks;
 mod pattern;
 mod song;
 
@@ -428,7 +429,8 @@ fn check_file(path: &Path, expect_silent_end: bool) -> Result<bool, String> {
         Report::analyse_with_tail(&samples, sample_rate * channels as u32)
     } else {
         Report::analyse(&samples)
-    };
+    }
+    .with_clicks(&samples, channels as usize, sample_rate);
     println!(
         "Checks for {} ({:.2} s, {sample_rate} Hz, {channels} ch):",
         path.display(),
