@@ -1,0 +1,55 @@
+# Builds, lints and tests on Windows, Linux and macOS on every push and pull request.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false # let the other OSes finish even if one fails
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux audio headers
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # Caches compiled dependencies between runs; first run is slow, later ones fast.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build release
+        run: cargo build --workspace --release
+
+      # Debug build on purpose: assert_no_alloc is active, so this also proves the
+      # audio code doesn't allocate on every OS. Exits non-zero if a check fails.
+      - name: Render test tone and check it
+        run: cargo run -p render-cli -- tone --freq 440 --out renders/tone-${{ runner.os }}.wav
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: renders-${{ runner.os }}
+          path: renders/

@@ -63,6 +63,18 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
+### Current state (milestone 1)
+- `dsp`: `SineOsc` (phase accumulator), `Smoother` (one-pole, snaps when f32 steps stall).
+- `engine`: `AtomicF32` for lock-free UI→audio params; `TestTone` + `ToneParams` (`Arc`, all atomics).
+- `app` (binary `daw`): `audio.rs` wraps cpal; lists devices with the host default always first
+  (ALSA in WSL omits it from the device list); stream errors split into fatal vs glitch counters.
+  `examples/list_devices.rs` diagnoses audio setups.
+- `render-cli` (binary `render`): `render tone …` and `render check file.wav`; writes 32-bit float
+  WAV, reads it back, checks silence/NaN/clipping/DC; exits 1 on failure. Render loop runs under
+  `assert_no_alloc` in debug builds (CI runs it on all three OSes).
+- Using cpal 0.18: device name is `device.to_string()`, ids via `device.id()`, errors are `cpal::Error` with `.kind()`.
+- WSL audio needs `libasound2-plugins` + `~/.asoundrc` routing default→pulse (see README).
+
 ## Core architecture: making new instruments easy
 
 The single most important design goal: **adding a new instrument should mean writing one new file plus one line in a registry. No UI code, no engine changes.**

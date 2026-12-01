@@ -1,0 +1,70 @@
+# DAW
+
+A personal, Ableton Live–style DAW written in Rust. See `CLAUDE.md` for the design.
+
+## Workspace
+
+| Crate | What it is |
+|---|---|
+| `crates/dsp` | Reusable DSP building blocks (oscillators, smoothers, …) |
+| `crates/engine` | Audio engine: no UI or device code |
+| `crates/app` | The `daw` program: egui window + cpal audio output |
+| `crates/render-cli` | The `render` program: offline rendering to WAV + automatic checks |
+| `crates/instruments`, `crates/effects` | Placeholders for now |
+
+## Linux / WSL (Ubuntu)
+
+Install Rust with [rustup](https://rustup.rs), then the system packages:
+
+```bash
+sudo apt install -y build-essential pkg-config libasound2-dev
+```
+
+**WSL only:** ALSA has no route to WSLg's PulseAudio server by default, so the app
+reports "device not available". Fix it once with:
+
+```bash
+sudo apt install -y libasound2-plugins
+printf 'pcm.!default pulse\nctl.!default pulse\n' > ~/.asoundrc
+```
+
+`libEGL`/`MESA`/`ZINK` warnings when the window opens under WSLg are harmless.
+
+## Windows (native, for live playing)
+
+1. Install [Git for Windows](https://git-scm.com/download/win) and Rust via
+   [rustup-init.exe](https://rustup.rs). Accept its offer to install the Visual Studio
+   C++ Build Tools (Rust's default Windows toolchain needs Microsoft's linker).
+2. In PowerShell, clone somewhere outside OneDrive:
+   ```powershell
+   git clone https://github.com/ryguy2407/daw.git C:\dev\daw
+   cd C:\dev\daw
+   ```
+3. Run it:
+   ```powershell
+   cargo run --release -p app
+   ```
+4. To get new changes made from WSL: `git pull`, then run again.
+
+## Arch / Omarchy (later)
+
+```bash
+sudo pacman -S --needed base-devel pkgconf alsa-lib rustup
+rustup default stable
+```
+
+PipeWire provides the ALSA default device, so no extra audio setup is needed.
+
+## Commands
+
+```bash
+cargo run -p app                          # the DAW window (debug: checks for audio-thread allocations)
+cargo run --release -p app                # optimised build
+cargo run -p render-cli -- tone --freq 440 --volume -12 --seconds 2 --out renders/tone.wav
+cargo run -p render-cli -- check renders/tone.wav
+cargo run -p app --example list_devices   # diagnose audio devices
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+```
+
+Rendered WAVs go in `renders/` (git-ignored). From Windows, open them via
+`\\wsl$\Ubuntu\home\<user>\projects\daw\renders`, or run `explorer.exe renders` in WSL.
