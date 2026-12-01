@@ -1,5 +1,5 @@
-//! The engine on the audio thread: a set of tracks (each with an instrument), the
-//! transport and the metronome, fed by a lock-free command queue.
+//! The engine on the audio thread: a set of tracks (each with an instrument and a row
+//! of clip slots), the transport and the metronome, fed by a lock-free command queue.
 //!
 //! Any thread (UI, MIDI) can push [`Command`]s; the audio thread applies them at the
 //! start of each buffer. Nothing here blocks or allocates on the audio thread.
@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crossbeam_queue::ArrayQueue;
 use dsp::Smoother;
 
+use crate::clip::MidiClip;
 use crate::input::InputSource;
+use crate::session::{ClipPlayer, ClipState, EventBuf, MAX_SCENES, Quantize};
 use crate::transport::{Metronome, Transport};
 use crate::{AtomicF32, AtomicF64, Instrument};
 
@@ -59,6 +61,28 @@ pub enum Command {
         track: usize,
         muted: bool,
     },
+    /// Put a clip in a slot (None = empty it). The old one comes back as garbage.
+    SetClip {
+        track: usize,
+        slot: usize,
+        clip: Option<Box<MidiClip>>,
+    },
+    /// Launch a clip at the next quantise boundary (starts the transport if stopped).
+    LaunchClip {
+        track: usize,
+        slot: usize,
+    },
+    /// Stop a track's clip at the next quantise boundary.
+    StopClip {
+        track: usize,
+    },
+    /// Launch row `slot` on every track (tracks with an empty slot there stop).
+    LaunchScene(usize),
+    /// Stop every track's clip at the next quantise boundary.
+    StopAllClips,
+    SetLaunchQuantize(Quantize),
+    /// Stop clips, release notes and remove the instrument and clips from a track.
+    ClearTrack(usize),
     /// Replace the audio input (None = no input). The old one comes back as garbage.
     SetInput(Option<InputSource>),
     /// Start the transport from the top.
@@ -74,6 +98,7 @@ pub enum Command {
 /// memory on the audio thread isn't allowed).
 pub enum Garbage {
     Instrument(Box<dyn Instrument>),
+    Clip(Box<MidiClip>),
     Input(InputSource),
 }
 
@@ -99,13 +124,17 @@ pub struct HostShared {
     pub playing: AtomicBool,
     /// Position in beats (updated once per buffer).
     pub beat: AtomicF64,
+    /// Each track's clip state, packed (see [`ClipState`](crate::session::ClipState)).
+    pub clip_states: [AtomicU32; MAX_TRACKS],
+    /// How far into its playing clip each track is (beats).
+    pub clip_positions: [AtomicF64; MAX_TRACKS],
 }
 
 impl HostShared {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             commands: ArrayQueue::new(1024),
-            garbage: ArrayQueue::new(64),
+            garbage: ArrayQueue::new(256),
             active_voices: AtomicU32::new(0),
             track_voices: std::array::from_fn(|_| AtomicU32::new(0)),
             track_peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
@@ -113,6 +142,8 @@ impl HostShared {
             input_glitches: AtomicU32::new(0),
             playing: AtomicBool::new(false),
             beat: AtomicF64::new(0.0),
+            clip_states: std::array::from_fn(|_| AtomicU32::new(ClipState::default().pack())),
+            clip_positions: std::array::from_fn(|_| AtomicF64::new(0.0)),
         })
     }
 
@@ -139,9 +170,11 @@ const VOLUME_SMOOTH_MS: f32 = 5.0;
 /// `live_notes` value for "not held".
 const NO_TRACK: u8 = u8::MAX;
 
-/// One track: an instrument plus its volume and mute.
+/// One track: an instrument, its clips, plus its volume and mute.
 struct Track {
     instrument: Option<Box<dyn Instrument>>,
+    clips: [Option<Box<MidiClip>>; MAX_SCENES],
+    player: ClipPlayer,
     volume: f32,
     muted: bool,
     /// The gain actually applied, gliding towards `volume` (or 0 when muted).
@@ -152,6 +185,8 @@ impl Track {
     fn new(sample_rate: f32) -> Self {
         Self {
             instrument: None,
+            clips: std::array::from_fn(|_| None),
+            player: ClipPlayer::new(),
             volume: 1.0,
             muted: false,
             gain: Smoother::new(1.0, VOLUME_SMOOTH_MS, sample_rate),
@@ -171,6 +206,9 @@ pub struct Host {
     shared: Arc<HostShared>,
     /// One track's output for one chunk.
     scratch: Vec<f32>,
+    /// One track's clip note events for one chunk.
+    events: EventBuf,
+    launch_quantize: Quantize,
     /// All tracks mixed, for one chunk.
     mix: Vec<f32>,
     /// Holds one chunk of input audio, padded with silence if the caller ran short.
@@ -202,6 +240,8 @@ impl Host {
             tracks: (0..MAX_TRACKS).map(|_| Track::new(sample_rate)).collect(),
             shared,
             scratch: vec![0.0; MAX_BLOCK],
+            events: EventBuf::new(),
+            launch_quantize: Quantize::Bars(1),
             mix: vec![0.0; MAX_BLOCK],
             in_scratch: vec![0.0; MAX_BLOCK],
             input: None,
@@ -236,6 +276,56 @@ impl Host {
             inst.set_sample_rate(self.sample_rate);
         }
         std::mem::replace(&mut t.instrument, instrument)
+    }
+
+    /// Put a clip in a slot, returning the old one. Like [`set_instrument`](Self::set_instrument),
+    /// for setting up before the host runs; afterwards send [`Command::SetClip`].
+    pub fn set_clip(
+        &mut self,
+        track: usize,
+        slot: usize,
+        clip: Option<Box<MidiClip>>,
+    ) -> Option<Box<MidiClip>> {
+        let Some(t) = self.tracks.get_mut(track) else {
+            return clip;
+        };
+        if slot >= MAX_SCENES {
+            return clip;
+        }
+        if t.player.is_playing_slot(slot) {
+            // The notes it was holding may not be in the new version: release them.
+            // (If the slot is now empty, the player stops.)
+            t.player.release_all(t.instrument.as_mut());
+            if clip.is_none() {
+                t.player.stop_now();
+            }
+        }
+        std::mem::replace(&mut t.clips[slot], clip)
+    }
+
+    /// Launch a clip (None = stop) on a track at the next quantise boundary.
+    fn launch(&mut self, track: usize, slot: Option<usize>) {
+        if track >= MAX_TRACKS || slot.is_some_and(|s| s >= MAX_SCENES) {
+            return;
+        }
+        if !self.transport.playing() {
+            if slot.is_none() {
+                return;
+            }
+            // Like Ableton: launching a clip while stopped starts the song.
+            self.transport.play();
+        }
+        let at = self
+            .launch_quantize
+            .next(self.transport.beat(), self.transport.beats_per_bar());
+        self.tracks[track].player.launch(slot, at);
+    }
+
+    fn stop_all_clips_now(&mut self) {
+        for t in &mut self.tracks {
+            t.player.stop_now();
+            t.player.release_all(t.instrument.as_mut());
+        }
     }
 
     pub fn set_track_volume(&mut self, track: usize, gain: f32) {
@@ -356,13 +446,59 @@ impl Host {
                 }
                 Command::SetTrackVolume { track, gain } => self.set_track_volume(track, gain),
                 Command::SetTrackMute { track, muted } => self.set_track_mute(track, muted),
+                Command::SetClip { track, slot, clip } => {
+                    if let Some(old) = self.set_clip(track, slot, clip) {
+                        self.throw_away(Garbage::Clip(old));
+                    }
+                }
+                Command::LaunchClip { track, slot } => self.launch(track, Some(slot)),
+                Command::StopClip { track } => self.launch(track, None),
+                Command::LaunchScene(slot) if slot < MAX_SCENES => {
+                    for track in 0..MAX_TRACKS {
+                        let t = &self.tracks[track];
+                        if t.clips[slot].is_some() {
+                            self.launch(track, Some(slot));
+                        } else if t.player.state().playing.is_some() {
+                            self.launch(track, None);
+                        }
+                    }
+                }
+                Command::LaunchScene(_) => {}
+                Command::StopAllClips => {
+                    for track in 0..MAX_TRACKS {
+                        self.launch(track, None);
+                    }
+                }
+                Command::SetLaunchQuantize(q) => self.launch_quantize = q,
+                Command::ClearTrack(track) if track < MAX_TRACKS => {
+                    for slot in 0..MAX_SCENES {
+                        if let Some(old) = self.set_clip(track, slot, None) {
+                            self.throw_away(Garbage::Clip(old));
+                        }
+                    }
+                    let t = &mut self.tracks[track];
+                    t.player.stop_now();
+                    t.player.release_all(t.instrument.as_mut());
+                    if let Some(old) = self.set_instrument(track, None) {
+                        self.throw_away(Garbage::Instrument(old));
+                    }
+                    for n in self.live_notes.iter_mut() {
+                        if *n as usize == track {
+                            *n = NO_TRACK;
+                        }
+                    }
+                }
+                Command::ClearTrack(_) => {}
                 Command::SetInput(new) => {
                     if let Some(old) = std::mem::replace(&mut self.input, new) {
                         self.throw_away(Garbage::Input(old));
                     }
                 }
                 Command::Play => self.transport.play(),
-                Command::Stop => self.transport.stop(),
+                Command::Stop => {
+                    self.transport.stop();
+                    self.stop_all_clips_now();
+                }
                 Command::SetTempo(bpm) => self.transport.set_bpm(bpm),
                 Command::SetBeatsPerBar(n) => self.transport.set_beats_per_bar(n),
                 Command::SetMetronome(on) => self.metronome.enabled = on,
@@ -429,12 +565,46 @@ impl Host {
             };
             let mix = &mut self.mix[..frames];
             mix.fill(0.0);
+            let playing = self.transport.playing();
+            let (b0, per) = (self.transport.beat(), self.transport.beats_per_sample());
             for (t, track) in self.tracks.iter_mut().enumerate() {
+                // Clip notes in this chunk, each at its exact sample.
+                let events = &mut self.events;
+                events.clear();
+                if playing {
+                    track.player.events(&track.clips, b0, per, frames, events);
+                    events.sort();
+                }
                 let Some(inst) = track.instrument.as_mut() else {
+                    for &(_, ev) in events.as_slice() {
+                        track.player.apply(ev, None);
+                    }
                     continue;
                 };
                 let buf = &mut self.scratch[..frames];
-                inst.process(audio_in, buf);
+                // Render up to each event, apply it, carry on: so a note that starts
+                // 300 samples into the chunk really starts there.
+                let mut pos = 0;
+                for &(offset, ev) in events.as_slice() {
+                    if offset > pos {
+                        let input = if audio_in.is_empty() {
+                            &[][..]
+                        } else {
+                            &audio_in[pos..offset]
+                        };
+                        inst.process(input, &mut buf[pos..offset]);
+                        pos = offset;
+                    }
+                    track.player.apply(ev, Some(&mut *inst));
+                }
+                if pos < frames {
+                    let input = if audio_in.is_empty() {
+                        &[][..]
+                    } else {
+                        &audio_in[pos..]
+                    };
+                    inst.process(input, &mut buf[pos..]);
+                }
                 let mut peak = 0.0f32;
                 for (m, &s) in mix.iter_mut().zip(buf.iter()) {
                     let s = s * track.gain.tick();
@@ -456,6 +626,9 @@ impl Host {
             let voices = track.instrument.as_ref().map_or(0, |i| i.active_voices());
             self.shared.track_voices[t].store(voices as u32, Ordering::Relaxed);
             total += voices;
+            self.shared.clip_states[t].store(track.player.state().pack(), Ordering::Relaxed);
+            let pos = track.player.position(&track.clips, self.transport.beat());
+            self.shared.clip_positions[t].set(pos.unwrap_or(0.0));
         }
         self.shared
             .active_voices
@@ -759,6 +932,109 @@ mod tests {
             matches!(shared.garbage.pop(), Some(Garbage::Instrument(_))),
             "an instrument sent to a missing track is handed back, not freed here"
         );
+    }
+
+    fn one_note_clip(start: f64, length: f64) -> Option<Box<MidiClip>> {
+        let note = crate::ClipNote {
+            start,
+            length,
+            note: 60,
+            velocity: 1.0,
+        };
+        Some(Box::new(MidiClip::new("c", 4.0, vec![note])))
+    }
+
+    /// First sample index where `out` (mono) changes to `value`, from `from`.
+    fn first(out: &[f32], from: usize, value: f32) -> Option<usize> {
+        out[from..]
+            .iter()
+            .position(|&s| s == value)
+            .map(|i| i + from)
+    }
+
+    #[test]
+    fn clip_notes_play_on_their_exact_sample() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        // 120 BPM: a beat is 24 000 samples. Note from beat 1.5 to 2.
+        host.set_clip(0, 2, one_note_clip(1.5, 0.5));
+        shared.send(Command::LaunchClip { track: 0, slot: 2 });
+        let mut out = vec![0.0f32; 4 * 24_000];
+        for block in out.chunks_mut(333) {
+            host.process(block, 1);
+        }
+        assert!(
+            shared.playing.load(Ordering::Relaxed),
+            "launch started the song"
+        );
+        assert_eq!(first(&out, 0, 0.5), Some(36_000), "note on at beat 1.5");
+        assert_eq!(first(&out, 36_000, 0.0), Some(48_000), "note off at beat 2");
+        let state = ClipState::unpack(shared.clip_states[0].load(Ordering::Relaxed));
+        assert_eq!(state.playing, Some(2));
+        assert!(
+            (shared.clip_positions[0].get() - 0.0).abs() < 1e-6,
+            "looped round"
+        );
+    }
+
+    #[test]
+    fn scenes_launch_on_the_bar_and_stop_releases_notes() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        host.set_instrument(1, dummy());
+        host.set_clip(0, 0, one_note_clip(0.0, 4.0)); // scene 0: track 0 only
+        host.set_clip(1, 1, one_note_clip(0.0, 4.0)); // scene 1: track 1 only
+        shared.send(Command::LaunchScene(0));
+        let mut out = vec![0.0f32; 4 * 24_000];
+        host.process(&mut out[..24_000], 1);
+        assert_eq!(out[100], 0.5, "track 0 playing");
+        // Launch scene 1 a beat into the first bar: it waits for bar 2 (beat 4).
+        shared.send(Command::LaunchScene(1));
+        for block in out[24_000..].chunks_mut(500) {
+            host.process(block, 1);
+        }
+        assert_eq!(out[90_000], 0.5, "still just track 0 before the bar");
+        let mut buf = vec![0.0f32; 1000];
+        host.process(&mut buf, 1);
+        assert_eq!(
+            buf[999], 0.5,
+            "track 1 took over at the bar, track 0 stopped"
+        );
+        assert_eq!(shared.track_voices[0].load(Ordering::Relaxed), 0);
+        assert_eq!(shared.track_voices[1].load(Ordering::Relaxed), 1);
+        shared.send(Command::Stop);
+        host.process(&mut buf, 1);
+        assert_eq!(
+            shared.active_voices.load(Ordering::Relaxed),
+            0,
+            "stop releases"
+        );
+        let state = ClipState::unpack(shared.clip_states[1].load(Ordering::Relaxed));
+        assert_eq!(state.playing, None);
+    }
+
+    #[test]
+    fn clearing_a_track_returns_everything_as_garbage() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        host.set_clip(0, 0, one_note_clip(0.0, 4.0));
+        host.set_clip(0, 5, one_note_clip(0.0, 4.0));
+        shared.send(Command::LaunchClip { track: 0, slot: 0 });
+        host.process(&mut [0.0; 64], 1);
+        shared.send(Command::ClearTrack(0));
+        let mut buf = [0.0; 64];
+        host.process(&mut buf, 1);
+        assert!(buf.iter().all(|&s| s == 0.0));
+        let mut clips = 0;
+        let mut instruments = 0;
+        while let Some(g) = shared.garbage.pop() {
+            match g {
+                Garbage::Clip(_) => clips += 1,
+                Garbage::Instrument(_) => instruments += 1,
+                Garbage::Input(_) => {}
+            }
+        }
+        assert_eq!((clips, instruments), (2, 1));
     }
 
     #[test]

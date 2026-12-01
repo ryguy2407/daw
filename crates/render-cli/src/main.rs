@@ -12,6 +12,7 @@
 mod analysis;
 mod clicks;
 mod pattern;
+mod session;
 mod song;
 mod voice;
 
@@ -130,6 +131,20 @@ enum Command {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Render a short scripted Session View performance: four tracks of example clips,
+    /// three scenes launched just before the bar line (so they switch on the bar).
+    Session {
+        #[arg(long, default_value_t = 120.0)]
+        bpm: f64,
+        /// Mix in the metronome.
+        #[arg(long)]
+        metronome: bool,
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Output .wav file.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// List instruments, their parameters and presets.
     List,
     /// Analyse an existing WAV file with the same automatic checks.
@@ -186,6 +201,14 @@ fn main() -> ExitCode {
             sample_rate,
             out,
         } => render_metronome(bpm, beats_per_bar, bars, sample_rate, &out),
+        Command::Session {
+            bpm,
+            metronome,
+            sample_rate,
+            out,
+        } => {
+            session::render(bpm, metronome, sample_rate, &out).and_then(|()| check_file(&out, true))
+        }
         Command::List => {
             list();
             Ok(true)

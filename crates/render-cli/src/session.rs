@@ -1,0 +1,109 @@
+//! `render session`: a little Session View performance, scripted. Four tracks play the
+//! example clips; scenes are launched a beat or two before the bar line, so you can
+//! hear the launch quantise make them switch exactly on the bar.
+
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use engine::{Command, Host, HostShared, MidiClip, apply_preset};
+use instruments::INSTRUMENTS;
+
+/// (instrument id, preset, example clip name, scenes it's in).
+const TRACKS: [(&str, &str, &str, &[usize]); 4] = [
+    ("subtractive", "Fat Bass", "Bass", &[0, 1, 2]),
+    ("subtractive", "Warm Pad", "Chords", &[0, 1, 2]),
+    ("fm", "Mission Bell", "Arpeggio", &[1, 2]),
+    ("fm", "Whistle", "Melody", &[2]),
+];
+
+/// (beat, what to press). Each launch lands on the next bar (every 4 beats).
+fn script() -> Vec<(f64, Command)> {
+    vec![
+        (0.0, Command::LaunchScene(0)),
+        (14.0, Command::LaunchScene(1)), // starts at beat 16
+        (30.5, Command::LaunchScene(2)), // starts at beat 32
+        (46.0, Command::StopAllClips),   // stops at beat 48
+    ]
+}
+
+pub fn render(bpm: f64, metronome: bool, sample_rate: u32, out: &Path) -> Result<(), String> {
+    let sr = sample_rate as f32;
+    let shared = HostShared::new();
+    let mut host = Host::new(None, shared.clone(), sr);
+    let examples = engine::clip::examples();
+    for (track, &(id, preset, clip, scenes)) in TRACKS.iter().enumerate() {
+        let info = INSTRUMENTS
+            .iter()
+            .find(|i| i.id == id)
+            .ok_or_else(|| format!("no instrument {id}"))?;
+        let mut inst = (info.create)(sr);
+        let p = info
+            .presets
+            .iter()
+            .find(|p| p.name == preset)
+            .ok_or_else(|| format!("no preset {preset}"))?;
+        apply_preset(inst.as_mut(), p);
+        host.set_instrument(track, Some(inst));
+        // Turn the tracks down a little: four instruments add up.
+        host.set_track_volume(track, 0.5);
+        let clip: &MidiClip = examples
+            .iter()
+            .find(|c| c.name == clip)
+            .ok_or_else(|| format!("no example clip {clip}"))?;
+        for &scene in scenes {
+            host.set_clip(track, scene, Some(Box::new(clip.clone())));
+        }
+    }
+    host.snap_volumes();
+    shared.send(Command::SetTempo(bpm));
+    shared.send(Command::SetMetronome(metronome));
+
+    let samples_per_beat = 60.0 / bpm * sample_rate as f64;
+    let mut script: Vec<(usize, Command)> = script()
+        .into_iter()
+        .map(|(beat, cmd)| ((beat * samples_per_beat).round() as usize, cmd))
+        .collect();
+    // Everything stops at beat 48; then 6 s for the last notes (the bell!) to ring out.
+    let total = (48.0 * samples_per_beat) as usize + 6 * sample_rate as usize;
+    let mut audio = vec![0.0f32; total];
+    let mut peak_voices = 0;
+    let start = Instant::now();
+    assert_no_alloc::assert_no_alloc(|| {
+        let mut pos = 0;
+        let mut next = 0;
+        while pos < total {
+            while next < script.len() && script[next].0 <= pos {
+                // Swap the command out (leaving a harmless placeholder) so it can be
+                // moved into the queue without cloning.
+                let cmd = std::mem::replace(&mut script[next].1, Command::StopAllClips);
+                shared.send(cmd);
+                next += 1;
+            }
+            let until = script.get(next).map_or(total, |s| s.0.min(total));
+            let end = (pos + super::BLOCK).min(until).max(pos + 1).min(total);
+            host.process(&mut audio[pos..end], 1);
+            peak_voices = peak_voices.max(shared.active_voices.load(Ordering::Relaxed));
+            pos = end;
+        }
+    });
+    let elapsed = start.elapsed().as_secs_f64();
+    super::write_wav(out, &audio, sample_rate)?;
+    let seconds = total as f64 / sample_rate as f64;
+    println!(
+        "Wrote {} ({seconds:.1} s at {bpm} BPM: scene 1 at bar 1, scene 2 at bar 5, \
+         scene 3 at bar 9, stop at bar 13)",
+        out.display()
+    );
+    println!(
+        "CPU: {:.1} ms for {seconds:.1} s = {:.0}x real time, 4 tracks, peak {peak_voices} voices{}",
+        elapsed * 1000.0,
+        seconds / elapsed.max(1e-9),
+        if cfg!(debug_assertions) {
+            " (debug build)"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}

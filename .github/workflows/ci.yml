@@ -65,6 +65,8 @@ jobs:
         run: cargo run -p render-cli -- instrument vocoder --preset "Auto Robot" --input renders/voice.wav --out renders/vocoder-follow-${{ runner.os }}.wav
       - name: Render the metronome and check click timing
         run: cargo run -p render-cli -- metronome --bpm 97.3 --beats-per-bar 3 --sample-rate 44100 --out renders/metronome-${{ runner.os }}.wav
+      - name: Render a scripted session (clips + scenes) and check it
+        run: cargo run -p render-cli -- session --metronome --out renders/session-${{ runner.os }}.wav
 
       - uses: actions/upload-artifact@v7
         with:

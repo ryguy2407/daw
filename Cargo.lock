@@ -1211,6 +1211,7 @@ dependencies = [
  "crossbeam-queue",
  "dsp",
  "hound",
+ "midly",
  "rtrb",
  "serde",
  "serde_json",

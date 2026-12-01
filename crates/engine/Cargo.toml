@@ -10,5 +10,6 @@ dsp.workspace = true
 crossbeam-queue.workspace = true
 rtrb.workspace = true
 hound.workspace = true
+midly.workspace = true
 serde.workspace = true
 serde_json.workspace = true
