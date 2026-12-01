@@ -10,7 +10,9 @@ name = "daw"
 path = "src/main.rs"
 
 [dependencies]
+dsp.workspace = true
 engine.workspace = true
+rtrb.workspace = true
 instruments.workspace = true
 cpal.workspace = true
 eframe.workspace = true

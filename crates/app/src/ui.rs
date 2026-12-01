@@ -7,7 +7,8 @@ use eframe::egui;
 use engine::{Command, Host, HostShared};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
-use crate::audio::{self, AudioOutput, OutputDevice};
+use crate::audio::{self, AudioDevice, AudioOutput};
+use crate::input::InputPanel;
 use crate::knob::knob;
 use crate::presets::{self, UserPreset};
 use crate::{keys, midi, platform};
@@ -27,7 +28,7 @@ pub struct DawApp {
     shared: Arc<HostShared>,
 
     // Audio output
-    devices: Vec<OutputDevice>,
+    devices: Vec<AudioDevice>,
     /// Id of the chosen device (ids survive a Refresh; list positions might not).
     selected: Option<String>,
     output: Option<AudioOutput>,
@@ -38,6 +39,9 @@ pub struct DawApp {
     midi_selected: Option<String>,
     midi: Option<midi::MidiConnection>,
     midi_error: Option<String>,
+
+    /// Audio input (mic or looped WAV) for instruments like the vocoder.
+    input: InputPanel,
 
     // Instrument. The UI keeps its own copy of every parameter value; the audio
     // thread's instrument is only ever changed by sending commands.
@@ -73,6 +77,7 @@ impl DawApp {
             midi_selected: None,
             midi: None,
             midi_error: None,
+            input: InputPanel::new(),
             instrument,
             params: &[],
             preset: None,
@@ -115,7 +120,7 @@ impl DawApp {
         self.devices = audio::list_output_devices();
     }
 
-    fn open_device(&mut self, dev: &OutputDevice) {
+    fn open_device(&mut self, dev: &AudioDevice) {
         // Drop the old stream first so two devices aren't both open.
         self.output = None;
         let shared = self.shared.clone();
@@ -124,6 +129,8 @@ impl DawApp {
         });
         match result {
             Ok(out) => {
+                // The new Host starts with no input: hand it the current one again.
+                self.input.apply(&self.shared, Some(out.sample_rate));
                 self.output = Some(out);
                 self.error = None;
             }
@@ -436,6 +443,10 @@ impl DawApp {
         if let Some(err) = &self.midi_error {
             ui.colored_label(ui.visuals().warn_fg_color, err);
         }
+
+        let sample_rate = self.output.as_ref().map(|o| o.sample_rate);
+        self.input
+            .ui(ui, &self.shared, sample_rate, self.instrument.uses_input);
     }
 
     fn instrument_section(&mut self, ui: &mut egui::Ui) {
@@ -504,13 +515,6 @@ impl DawApp {
         }
         if let Some(choice) = new_preset {
             self.select_preset(choice);
-        }
-        if self.instrument.uses_input {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "This instrument shapes audio input (a mic). Live input isn't wired up yet, \
-                 so it's silent here; use `render --input` for now.",
-            );
         }
         self.save_row(ui);
         for msg in &self.preset_messages {

@@ -63,7 +63,7 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 4 in progress: FM synth done; vocoder steps 1–2 of 3 done)
+### Current state (milestone 4 done: FM synth + 8-bit vocoder with live input)
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
   at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
   `Svf` (Cytomic TPT `lowpass` + unity-peak `bandpass`; `tick(x, &SvfCoeffs)` for fixed filters; state flushed
@@ -72,12 +72,16 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   arrives exactly on time: portamento), `FmOperator` (phase-mod sine + averaged feedback), `Noise` (xorshift
   white), `DcBlocker` (10 Hz one-pole HP; FM at integer ratios makes DC), `PitchDetector` (YIN on a
   low-passed, decimated ~12 kHz copy; fixed buffers; estimate every ~5 ms; `None` for silence/noise),
-  `Scale` (12-bit note mask) + `Quantizer` (snap to scale with hysteresis), `midi_to_hz`/`hz_to_midi`.
+  `Scale` (12-bit note mask) + `Quantizer` (snap to scale with hysteresis), `StreamResampler` (live linear
+  rate conversion), `midi_to_hz`/`hz_to_midi`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`),
   `Preset` (key→value pairs, unspecified = default), `apply_preset`; `ParamDef::{to_normalized,from_normalized,format}`;
   `host::Host` (audio-thread side: owns `Box<dyn Instrument>`, drains `Command`s from `HostShared.commands`
-  (crossbeam `ArrayQueue`, multi-producer: UI + MIDI), handles sustain pedal, sends swapped-out instruments back on
-  `HostShared.garbage` to be freed by the UI); `preset_file::PresetFile` (JSON: format, instrument, name, params
+  (crossbeam `ArrayQueue`, multi-producer: UI + MIDI), handles sustain pedal, sends swapped-out instruments and inputs back on
+  `HostShared.garbage` (`Garbage` enum) to be freed by the UI; optional `InputSource` set by `Command::SetInput`:
+  `Live` (rtrb ring buffer from a mic thread, adaptive jitter buffer: safety level doubles when dry, unused delay
+  trimmed with a crossfade every 0.5 s, relaxes every 10 s) or `Loop` (WAV in memory); `input_peak`/`input_glitches`
+  atomics for the UI); `wav` (read/`read_mono` WAVs, shared by CLI and app); `preset_file::PresetFile` (JSON: format, instrument, name, params
   key→value; load clamps, fills defaults, reports unknown keys); `AtomicF32`; `TestTone` + `ToneParams` (used by `render tone`).
 - `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
   New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
@@ -90,12 +94,14 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   carrier (+ noise for sibilants, following the loudest note's envelope) → DC blocker → `Bitcrusher`; formant
   shift moves carrier bands. Follow Voice mode: `PitchDetector` → `Quantizer` (Free/Chromatic/Major/
   Minor/pentatonics + key) → `Glide` (Retune ms) → pulse osc + harmony notes; keys ignored, carrier gated
-  with a 200 ms hang. Presets Auto Robot, Power Chip, Smooth Talker. Plan: step 3 live mic input in the app
-  (plus looping a WAV file as input). `InstrumentInfo.uses_input` makes the CLI demand `--input` and the app show a
+  with a 200 ms hang. Presets Auto Robot, Power Chip, Smooth Talker. Live input: app `input.rs` row (mic or looped
+  WAV, drag-and-drop, level meter). Later: drift compensation (adjust resample ratio from buffer level) instead
+  of trims/gaps; WSL's mic is very bursty (~1 gap per 10 s there). `InstrumentInfo.uses_input` makes the CLI demand `--input` and the app show a
   hint. `common.rs`: `p()` ParamDef shorthand, `db_to_gain`, `pick_voice`
   (same note → free → quietest releasing → oldest), shared by all instruments.
   Factory presets live in code; user presets are JSON files (see app `presets.rs`).
-- `app` (binary `daw`): `audio.rs` wraps cpal (`AudioOutput::start(device, make_host)`); lists devices with the host
+- `app` (binary `daw`): `audio.rs` wraps cpal (`AudioOutput::start(device, make_host)`, `AudioInput::start(device,
+  out_rate)` → mono at the output rate into an rtrb ring; `#[ignore]` hardware test pulls a real mic through a Host); lists devices with the host
   default always first (ALSA in WSL omits it); stream errors split into fatal vs glitch counters. `midi.rs` (midir;
   note on/off, CC64 sustain, CC120/123), `knob.rs` (knob widget from `ParamDef`), `keys.rs` (Ableton-style QWERTY
   playing, Z/X octave), `presets.rs` (user presets in `directories` data dir `presets/<instrument>/*.json`),

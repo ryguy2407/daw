@@ -70,9 +70,24 @@ cargo run -p render-cli -- test-voice --out renders/voice.wav        # synthetic
 cargo run --release -p render-cli -- instrument vocoder --preset all --input renders/voice.wav --midi renders/voice.mid --out renders/vocoder
 cargo run --release -p render-cli -- instrument <id> --input voice.wav --out renders/robot.wav  # WAV as "mic" input
 cargo run -p render-cli -- check renders/tone.wav
-cargo run -p app --example list_devices   # diagnose audio devices
+cargo run -p app --example list_devices   # diagnose audio devices (outputs, then records 1 s from the mic)
+cargo test -p app -- --ignored --nocapture  # live mic -> engine test (needs a mic)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
+
+## Audio input (vocoder)
+
+The **Input** row picks what the vocoder hears:
+
+- **A mic / audio interface**: live. Its sample rate is converted to the output's if they
+  differ, and stereo inputs are mixed to mono.
+- **WAV file (loop)**: type a path and press Load, or drop a `.wav` on the window. No mic
+  needed, so it works in WSL too: try `renders/voice.wav` from `render test-voice`.
+
+The level meter should peak around -12 to -6 dB when you sing; adjust the vocoder's Input
+Gain knob if not. Live input adds ~10 ms of delay by default, and more if the mic delivers
+audio in uneven bursts (it adapts automatically). "Input hiccups" counts short gaps.
+WSL's mic is very bursty, so expect some there. Use the native Windows build for playing.
 
 ## Presets
 
