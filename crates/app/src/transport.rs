@@ -7,17 +7,27 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use engine::transport::{DEFAULT_BPM, MAX_BPM, MIN_BPM};
-use engine::{Command, HostShared};
+use engine::{Command, HostShared, Quantize};
 
 /// Taps further apart than this start a new tap-tempo count.
 const TAP_RESET: Duration = Duration::from_secs(2);
 /// How many recent taps to average.
 const TAP_KEEP: usize = 6;
 
+/// Choices for when launched clips start.
+const QUANTIZE: [(Quantize, &str); 5] = [
+    (Quantize::None, "Now"),
+    (Quantize::Beats(1), "1 beat"),
+    (Quantize::Bars(1), "1 bar"),
+    (Quantize::Bars(2), "2 bars"),
+    (Quantize::Bars(4), "4 bars"),
+];
+
 pub struct TransportPanel {
     bpm: f64,
     beats_per_bar: u32,
     metronome: bool,
+    quantize: Quantize,
     taps: Vec<Instant>,
 }
 
@@ -27,6 +37,7 @@ impl TransportPanel {
             bpm: DEFAULT_BPM,
             beats_per_bar: 4,
             metronome: true,
+            quantize: Quantize::Bars(1),
             taps: Vec::new(),
         }
     }
@@ -37,6 +48,11 @@ impl TransportPanel {
         shared.send(Command::SetTempo(self.bpm));
         shared.send(Command::SetBeatsPerBar(self.beats_per_bar));
         shared.send(Command::SetMetronome(self.metronome));
+        shared.send(Command::SetLaunchQuantize(self.quantize));
+    }
+
+    pub fn beats_per_bar(&self) -> u32 {
+        self.beats_per_bar
     }
 
     fn toggle_play(shared: &HostShared) {
@@ -75,7 +91,7 @@ impl TransportPanel {
         let playing = shared.playing.load(Ordering::Relaxed);
         let beat = shared.beat.get();
         ui.horizontal(|ui| {
-            let label = if playing { "⏹ Stop" } else { "▶ Play" };
+            let label = if playing { "■ Stop" } else { "▶ Play" };
             if ui
                 .add(egui::Button::new(label).min_size(egui::vec2(70.0, 0.0)))
                 .on_hover_text("Space bar")
@@ -115,6 +131,22 @@ impl TransportPanel {
             if ui.toggle_value(&mut self.metronome, "Metronome").changed() {
                 shared.send(Command::SetMetronome(self.metronome));
             }
+            let current = QUANTIZE
+                .iter()
+                .find(|(q, _)| *q == self.quantize)
+                .map_or("?", |(_, name)| name);
+            egui::ComboBox::from_id_salt("quantize")
+                .selected_text(format!("Launch: {current}"))
+                .show_ui(ui, |ui| {
+                    for (q, name) in QUANTIZE {
+                        if ui.selectable_label(self.quantize == q, name).clicked() {
+                            self.quantize = q;
+                            shared.send(Command::SetLaunchQuantize(q));
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("When a launched clip or scene starts");
 
             ui.separator();
             // Bars and beats count from 1, like every DAW.

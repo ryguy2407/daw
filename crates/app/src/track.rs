@@ -4,7 +4,7 @@
 //! changed by sending commands (tagged with the track's engine `slot`).
 
 use eframe::egui;
-use engine::{Command, Host, HostShared};
+use engine::{Command, Host, HostShared, MidiClip};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::knob::knob;
@@ -17,6 +17,9 @@ pub enum PresetChoice {
     Factory(usize),
     User(usize),
 }
+
+/// Clip slots shown per track (rows in the grid). The engine has room for more.
+pub const SCENES: usize = 8;
 
 /// Track volume range in dB. The bottom of the range means silent.
 pub const MIN_DB: f32 = -60.0;
@@ -35,6 +38,8 @@ pub struct TrackUi {
     preset_messages: Vec<String>,
     /// Some(name) while the "save as" box is open.
     save_name: Option<String>,
+    /// The clips in this track's slots (the UI's copy; the engine has its own).
+    pub clips: Vec<Option<MidiClip>>,
     pub volume_db: f32,
     pub muted: bool,
     /// Meter level shown (peak, falling back slowly).
@@ -52,6 +57,7 @@ impl TrackUi {
             user_presets: Vec::new(),
             preset_messages: Vec::new(),
             save_name: None,
+            clips: vec![None; SCENES],
             volume_db: 0.0,
             muted: false,
             level: 0.0,
@@ -80,6 +86,24 @@ impl TrackUi {
         host.set_instrument(self.slot, Some(self.build_instrument(sample_rate)));
         host.set_track_volume(self.slot, self.gain());
         host.set_track_mute(self.slot, self.muted);
+        for (scene, clip) in self.clips.iter().enumerate() {
+            if let Some(clip) = clip {
+                host.set_clip(self.slot, scene, Some(Box::new(clip.clone())));
+            }
+        }
+    }
+
+    /// Put a clip in one of this track's slots (None = empty it), here and in the engine.
+    pub fn set_clip(&mut self, scene: usize, clip: Option<MidiClip>, shared: &HostShared) {
+        if scene >= SCENES {
+            return;
+        }
+        self.clips[scene] = clip.clone();
+        shared.send(Command::SetClip {
+            track: self.slot,
+            slot: scene,
+            clip: clip.map(Box::new),
+        });
     }
 
     /// Send a fresh instance of the instrument to the engine track.

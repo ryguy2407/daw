@@ -65,7 +65,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 
 ### Current state (milestone 5 in progress: Session View)
 Milestone 5 plan: (1) transport + metronome ✅ (2) multiple tracks, each with its own instrument ✅
-(3) MIDI clips + clip grid, quantised launch (next bar), scenes (4) record MIDI into clips (count-in,
+(3) MIDI clips + clip grid, quantised launch (next bar), scenes ✅ (4) record MIDI into clips (count-in,
 overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchpad / APC Mini).
 
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
@@ -90,7 +90,16 @@ overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchp
   `HostShared.garbage` (`Garbage` enum) to be freed by the UI; optional `InputSource` set by `Command::SetInput`:
   `Live` (rtrb ring buffer from a mic thread, adaptive jitter buffer: safety level doubles when dry, unused delay
   trimmed with a crossfade every 0.5 s, relaxes every 10 s) or `Loop` (WAV in memory); `input_peak`/`input_glitches`
-  atomics for the UI); `transport::Transport` (tempo, beats/bar, play from top/stop; counts whole samples
+  atomics for the UI); `clip::MidiClip` (name, loop length in beats, notes
+  `ClipNote{start,length,note,velocity}` tidied by `new`: sorted, cut at the loop end; `from_midi_file` (midly,
+  merged tracks, length rounded up to bars); `examples()` = 4-bar Bass/Chords/Arpeggio/Melody in A minor);
+  `session` (`MAX_SCENES` 16 slots per track; `ClipPlayer` per track turns the playing clip into
+  sample-accurate `NoteEvent`s per block into a fixed `EventBuf` (sorted in place: offs before ons), loops,
+  switches/stops at `Quantize::next` boundary with an `AllOff`, tracks its own held notes so it always releases
+  them; `ClipState` packed into `HostShared.clip_states`, `clip_positions`). Host renders each track's
+  instrument in pieces split at its events. Commands `SetClip/LaunchClip/StopClip/LaunchScene/StopAllClips/
+  SetLaunchQuantize/ClearTrack`; launching while stopped starts the transport; Stop stops all clips;
+  `transport::Transport` (tempo, beats/bar, play from top/stop; counts whole samples
   since the last tempo change and announces beats strictly in order via `advance(frames, on_beat(offset, n))`,
   so beats are sample-accurate and never drift/skip/double) + `Metronome`, owned by the Host (runs even with no
   instrument; `Command::{Play, Stop, SetTempo, SetBeatsPerBar, SetMetronome}`; `HostShared.{playing, beat}`
@@ -120,8 +129,12 @@ overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchp
   playing, Z/X octave), `presets.rs` (user presets in `directories` data dir `presets/<instrument>/*.json`),
   `platform.rs` (all `#[cfg]` OS-specific code, e.g. open folder), `transport.rs` (top bar: play/stop + space,
   BPM drag + tap tempo, beats/bar, metronome, bar.beat + beat lights; re-sent with `apply` when a new Host starts), `track.rs` (`TrackUi`: one track's instrument, preset/knob values,
-  volume dB + mute, meter; `set_up` rebuilds it on a new Host), `ui.rs` (device/MIDI pickers, track columns
-  (select, meter, volume, mute, remove, + Track; slots reused), selected track's editor below), `screenshot.rs`
+  clips (`SCENES` = 8 shown), volume dB + mute, meter; `set_up` rebuilds it all on a new Host), `ui.rs`
+  (collapsible device/MIDI/input setup, then the grid, clip panel and selected track's editor) with child
+  module `ui/session.rs` (clip grid: track columns of painted clip cells (green = playing + progress, flashing =
+  pending), ■ stop per track, scene ▶ column + ■ All; clip panel: add example / load or drop .mid into the
+  selected slot, length in bars, delete, piano-roll preview with playhead), `transport.rs` also has the launch
+  quantise picker, `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
@@ -129,7 +142,8 @@ overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchp
   [--input file.wav] [--transpose n]` (`--input` = mono audio_in via `Host::process_with_input`, resampled by
   `input.rs`, padded to full length; demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
   timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
-  "ends silent" check), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
+  "ends silent" check), `render session [--bpm --metronome]` (`session.rs`: 4 tracks of example
+  clips, 3 scenes launched just before bar lines, stop all), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
   lands within half a sample of its beat), `render demo-midi --out x.mid`, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
   with known pitches, plus `v.mid` chords; `voice.rs`), `render list`,
   `render check file.wav`; writes 32-bit float

@@ -22,7 +22,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("DAW")
-            .with_inner_size([720.0, 480.0])
+            .with_inner_size([1000.0, 780.0])
             .with_min_inner_size([360.0, 300.0]),
         ..Default::default()
     };

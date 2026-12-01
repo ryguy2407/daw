@@ -70,6 +70,7 @@ cargo run -p render-cli -- test-voice --out renders/voice.wav        # synthetic
 cargo run --release -p render-cli -- instrument vocoder --preset all --input renders/voice.wav --midi renders/voice.mid --out renders/vocoder
 cargo run --release -p render-cli -- instrument <id> --input voice.wav --out renders/robot.wav  # WAV as "mic" input
 cargo run -p render-cli -- metronome --bpm 120 --bars 4 --out renders/metronome.wav   # transport + click timing check
+cargo run --release -p render-cli -- session --metronome --out renders/session.wav    # scripted clips + scenes
 cargo run -p render-cli -- check renders/tone.wav
 cargo run -p app --example list_devices   # diagnose audio devices (outputs, then records 1 s from the mic)
 cargo test -p app -- --ignored --nocapture  # live mic -> engine test (needs a mic)
@@ -95,6 +96,19 @@ WSL's mic is very bursty, so expect some there. Use the native Windows build for
 The bar at the top: **Play/Stop** (or the space bar; play always starts from bar 1), tempo
 (drag the number, or click **Tap** in time), beats per bar, and the **Metronome** (accent on
 beat 1). The lights show the current beat.
+
+## Session View (clips)
+
+The grid has a column per track and a row per **scene**:
+
+- Click an empty slot, then **Add example** (Bass, Chords, Arpeggio, Melody; they fit together)
+  or **Load MIDI** (or drop a `.mid` file on the window) to put a clip there.
+- Click a clip to launch it. It starts on the next bar (change this with **Launch:** in the top bar)
+  and loops. Green = playing, flashing = about to start.
+- **■** under a track stops it; a scene's **▶** launches that whole row; **■ All** stops everything.
+- Launching a clip while stopped starts the song from bar 1. **Stop** (or space) stops all clips.
+
+Try it in WSL without hearing it: `render session --metronome --out renders/session.wav`.
 
 ## Tracks
 

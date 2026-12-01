@@ -10,12 +10,11 @@ use instruments::INSTRUMENTS;
 use crate::audio::{self, AudioDevice, AudioOutput};
 use crate::input::InputPanel;
 use crate::screenshot::Screenshot;
-use crate::track::{self, TrackUi};
+use crate::track::TrackUi;
+
+mod session;
 use crate::transport::TransportPanel;
 use crate::{keys, midi};
-
-/// Width of a track column.
-const TRACK_WIDTH: f32 = 130.0;
 
 /// Velocity for notes played on the computer keyboard.
 const KEY_VELOCITY: f32 = 0.8;
@@ -46,6 +45,12 @@ pub struct DawApp {
     tracks: Vec<TrackUi>,
     /// Index into `tracks` of the track being edited and played live.
     current: usize,
+    /// The clip slot clicked last: (track slot, scene).
+    selected_clip: Option<(usize, usize)>,
+    /// Path typed into the clip panel's "Load MIDI" box.
+    midi_path: String,
+    /// Problem loading a clip.
+    clip_message: Option<String>,
 
     // Computer keyboard
     /// MIDI note of the C that the A key plays.
@@ -73,6 +78,9 @@ impl DawApp {
             transport: TransportPanel::new(),
             tracks: vec![TrackUi::new(0, &INSTRUMENTS[0])],
             current: 0,
+            selected_clip: None,
+            midi_path: String::new(),
+            clip_message: None,
             base_note: 60,
             held_keys: HashMap::new(),
             screenshot: Screenshot::from_env(),
@@ -315,112 +323,14 @@ impl DawApp {
             return;
         }
         let track = self.tracks.remove(index);
-        self.shared.send(Command::SetInstrument {
-            track: track.slot,
-            instrument: None,
-        });
+        // Stops its clips and hands its instrument and clips back to be freed.
+        self.shared.send(Command::ClearTrack(track.slot));
         let current = if self.current > index || self.current == self.tracks.len() {
             self.current.saturating_sub(1)
         } else {
             self.current
         };
         self.select_track(current);
-    }
-
-    /// The tracks as columns, like Ableton's Session View: click a name to select it
-    /// (the selected track gets the keyboard and the knobs below).
-    fn tracks_section(&mut self, ui: &mut egui::Ui) {
-        let mut select = None;
-        let mut remove = None;
-        let can_remove = self.tracks.len() > 1;
-        egui::ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                for (i, t) in self.tracks.iter_mut().enumerate() {
-                    let level = t.read_meter(&self.shared);
-                    let selected = i == self.current;
-                    let frame = egui::Frame::group(ui.style()).fill(if selected {
-                        ui.visuals().selection.bg_fill.gamma_multiply(0.35)
-                    } else {
-                        ui.visuals().faint_bg_color
-                    });
-                    frame.show(ui, |ui| {
-                        ui.set_width(TRACK_WIDTH);
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                let name = egui::Button::selectable(selected, t.name())
-                                    .truncate()
-                                    .min_size(egui::vec2(TRACK_WIDTH - 24.0, 0.0));
-                                if ui.add_sized([TRACK_WIDTH - 24.0, 18.0], name).clicked() {
-                                    select = Some(i);
-                                }
-                                if ui
-                                    .add_enabled(can_remove, egui::Button::new("✕").small())
-                                    .on_hover_text("Remove track")
-                                    .clicked()
-                                {
-                                    remove = Some(i);
-                                }
-                            });
-                            track::meter(ui, level, TRACK_WIDTH);
-                            ui.horizontal(|ui| {
-                                let vol = ui.add(
-                                    egui::DragValue::new(&mut t.volume_db)
-                                        .range(track::MIN_DB..=track::MAX_DB)
-                                        .speed(0.3)
-                                        .max_decimals(1)
-                                        .custom_formatter(|db, _| {
-                                            if db <= track::MIN_DB as f64 {
-                                                "-inf dB".into()
-                                            } else {
-                                                format!("{db:.1} dB")
-                                            }
-                                        }),
-                                );
-                                if vol.double_clicked() {
-                                    t.volume_db = 0.0;
-                                }
-                                if vol.changed() || vol.double_clicked() {
-                                    self.shared.send(Command::SetTrackVolume {
-                                        track: t.slot,
-                                        gain: t.gain(),
-                                    });
-                                }
-                                if ui
-                                    .toggle_value(&mut t.muted, "M")
-                                    .on_hover_text("Mute")
-                                    .changed()
-                                {
-                                    self.shared.send(Command::SetTrackMute {
-                                        track: t.slot,
-                                        muted: t.muted,
-                                    });
-                                }
-                            });
-                        });
-                    });
-                }
-                if self.tracks.len() < MAX_TRACKS && ui.button("+ Track").clicked() {
-                    self.add_track();
-                }
-            });
-        });
-        if let Some(i) = remove {
-            self.remove_track(i);
-        } else if let Some(i) = select {
-            self.select_track(i);
-        }
-        ui.horizontal(|ui| {
-            if ui
-                .button("Panic")
-                .on_hover_text("Silence all notes on all tracks immediately")
-                .clicked()
-            {
-                self.release_all_keys();
-                self.shared.send(Command::Panic);
-            }
-            let voices = self.shared.active_voices.load(Ordering::Relaxed);
-            ui.weak(format!("{voices} voice(s) in total"));
-        });
     }
 }
 
@@ -441,9 +351,16 @@ impl eframe::App for DawApp {
         });
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                self.device_section(ui);
+                // Device setup folds away; it opens by itself if something's wrong.
+                let trouble = self.output.is_none() || self.error.is_some();
+                egui::CollapsingHeader::new("Setup: audio, MIDI, input")
+                    .default_open(trouble)
+                    .open(trouble.then_some(true))
+                    .show(ui, |ui| self.device_section(ui));
                 ui.separator();
-                self.tracks_section(ui);
+                self.session_grid(ui);
+                ui.separator();
+                self.clip_panel(ui);
                 ui.separator();
                 let sample_rate = self.sample_rate();
                 self.tracks[self.current].editor_ui(ui, &self.shared, sample_rate);
