@@ -1,0 +1,25 @@
+mod audio;
+mod ui;
+
+// In debug builds, swap in an allocator that can detect allocations. Any allocation
+// made inside `assert_no_alloc(|| ...)` (we wrap the audio callback in it) aborts the
+// program with a message, so real-time rule violations show up straight away.
+// Release builds use the normal allocator with zero overhead.
+#[cfg(debug_assertions)]
+#[global_allocator]
+static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("DAW")
+            .with_inner_size([420.0, 300.0])
+            .with_min_inner_size([300.0, 220.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "DAW",
+        options,
+        Box::new(|_cc| Ok(Box::new(ui::DawApp::new()))),
+    )
+}

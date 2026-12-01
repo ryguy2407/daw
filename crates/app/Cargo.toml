@@ -1,0 +1,16 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "daw"
+path = "src/main.rs"
+
+[dependencies]
+engine.workspace = true
+cpal.workspace = true
+eframe.workspace = true
+assert_no_alloc.workspace = true
