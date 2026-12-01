@@ -109,8 +109,9 @@ pub trait Instrument: Send {
     fn note_off(&mut self, note: u8);
     /// `value` is in the parameter's own units (Hz, ms, ...), clamped to its range.
     fn set_param(&mut self, id: usize, value: f32);
-    /// Overwrite `out` with mono audio. `audio_in` is live input for vocoders etc.;
-    /// most instruments ignore it.
+    /// Overwrite `out` with mono audio. `audio_in` is mono input audio (mic, or a WAV in
+    /// the render CLI) for vocoders etc.: either empty (no input connected) or exactly
+    /// `out.len()` samples. Most instruments ignore it.
     fn process(&mut self, audio_in: &[f32], out: &mut [f32]);
     /// Silence everything immediately (stop button, panic).
     fn reset(&mut self);

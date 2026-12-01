@@ -66,6 +66,7 @@ cargo run -p render-cli -- list                                  # instruments, 
 cargo run --release -p render-cli -- instrument subtractive --preset all --out renders/subtractive
 cargo run --release -p render-cli -- instrument subtractive --preset Pluck --midi riff.mid --out renders/riff.wav
 cargo run -p render-cli -- demo-midi --out renders/demo.mid          # the demo pattern as a .mid
+cargo run --release -p render-cli -- instrument <id> --input voice.wav --out renders/robot.wav  # WAV as "mic" input
 cargo run -p render-cli -- check renders/tone.wav
 cargo run -p app --example list_devices   # diagnose audio devices
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
@@ -89,6 +90,9 @@ To share a sound, send the `.json` file; the receiver drops it into the same fol
 All tracks and channels are merged onto the one instrument; the file's tempo changes are
 followed; the sustain pedal (CC64) works. Export a riff from any DAW or notation app
 (MuseScore, Ableton, Reaper…) as `.mid` and drop it in the repo or `renders/`.
+
+`--input file.wav` feeds a recording into the instrument's audio input, standing in for the mic
+(for the vocoder). Any WAV works: stereo is mixed to mono, other sample rates are converted.
 
 Rendered WAVs go in `renders/` (git-ignored). From Windows, open them via
 `\\wsl$\Ubuntu\home\<user>\projects\daw\renders`, or run `explorer.exe renders` in WSL.

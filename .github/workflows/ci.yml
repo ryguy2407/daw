@@ -53,8 +53,8 @@ jobs:
       # so this also proves the instrument + host don't allocate on the audio path).
       - name: Write demo MIDI file
         run: cargo run -p render-cli -- demo-midi --out renders/demo.mid
-      - name: Render the MIDI file and check it
-        run: cargo run -p render-cli -- instrument subtractive --preset Pluck --midi renders/demo.mid --out renders/demo-${{ runner.os }}.wav
+      - name: Render the MIDI file (with the tone as audio input) and check it
+        run: cargo run -p render-cli -- instrument subtractive --preset Pluck --midi renders/demo.mid --input renders/tone-${{ runner.os }}.wav --out renders/demo-${{ runner.os }}.wav
 
       - uses: actions/upload-artifact@v7
         with:

@@ -77,6 +77,8 @@ pub struct Host {
     instrument: Option<Box<dyn Instrument>>,
     shared: Arc<HostShared>,
     scratch: Vec<f32>,
+    /// Holds one chunk of input audio, padded with silence if the caller ran short.
+    in_scratch: Vec<f32>,
     sample_rate: f32,
     pedal_down: bool,
     /// Notes released while the pedal was down, waiting for pedal-up.
@@ -93,6 +95,7 @@ impl Host {
             instrument,
             shared,
             scratch: vec![0.0; MAX_BLOCK],
+            in_scratch: vec![0.0; MAX_BLOCK],
             sample_rate,
             pedal_down: false,
             sustained: [false; 128],
@@ -155,16 +158,33 @@ impl Host {
 
     /// Fill an interleaved buffer (`channels` samples per frame). Real-time safe.
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
+        self.process_with_input(&[], out, channels);
+    }
+
+    /// Like [`process`](Self::process), also giving the instrument mono input audio, one
+    /// sample per output frame. Pass `&[]` for no input; if `input` is shorter than
+    /// the buffer, the rest is treated as silence.
+    pub fn process_with_input(&mut self, input: &[f32], out: &mut [f32], channels: usize) {
         self.handle_commands();
         let channels = channels.max(1);
         let Some(inst) = self.instrument.as_mut() else {
             out.fill(0.0);
             return;
         };
-        for chunk in out.chunks_mut(MAX_BLOCK * channels) {
+        for (i, chunk) in out.chunks_mut(MAX_BLOCK * channels).enumerate() {
             let frames = chunk.len() / channels;
             let mono = &mut self.scratch[..frames];
-            inst.process(&[], mono);
+            let audio_in: &[f32] = if input.is_empty() {
+                &[]
+            } else {
+                let start = (i * MAX_BLOCK).min(input.len());
+                let have = &input[start..(start + frames).min(input.len())];
+                let buf = &mut self.in_scratch[..frames];
+                buf[..have.len()].copy_from_slice(have);
+                buf[have.len()..].fill(0.0);
+                buf
+            };
+            inst.process(audio_in, mono);
             for (frame, &s) in chunk.chunks_exact_mut(channels).zip(mono.iter()) {
                 frame.fill(s);
             }
@@ -199,8 +219,13 @@ mod tests {
             self.held = self.held.saturating_sub(1);
         }
         fn set_param(&mut self, _: usize, _: f32) {}
-        fn process(&mut self, _: &[f32], out: &mut [f32]) {
+        /// 0.5 while a note is held, plus the input audio (so tests can see it).
+        fn process(&mut self, audio_in: &[f32], out: &mut [f32]) {
+            assert!(audio_in.is_empty() || audio_in.len() == out.len());
             out.fill(if self.held > 0 { 0.5 } else { 0.0 });
+            for (o, i) in out.iter_mut().zip(audio_in) {
+                *o += i;
+            }
         }
         fn reset(&mut self) {
             self.held = 0;
@@ -246,6 +271,20 @@ mod tests {
         shared.send(Command::Sustain(false));
         host.process(&mut buf, 1);
         assert_eq!(buf[0], 0.0, "pedal up should release it");
+    }
+
+    #[test]
+    fn input_audio_reaches_the_instrument() {
+        let shared = HostShared::new();
+        let mut host = Host::new(Some(Box::new(Dummy { held: 0 })), shared, 48_000.0);
+        // 3000 frames (several chunks) of stereo output, but only 2500 input samples.
+        let input: Vec<f32> = (0..2500).map(|i| i as f32 / 10_000.0).collect();
+        let mut buf = vec![9.0; 2 * 3000];
+        host.process_with_input(&input, &mut buf, 2);
+        for (n, frame) in buf.chunks(2).enumerate() {
+            let want = input.get(n).copied().unwrap_or(0.0);
+            assert_eq!(frame, [want, want], "frame {n}");
+        }
     }
 
     #[test]

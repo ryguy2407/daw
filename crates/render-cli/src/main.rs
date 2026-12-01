@@ -4,11 +4,13 @@
 //!     cargo run -p render-cli -- instrument subtractive --preset "Fat Bass" --out bass.wav
 //!     cargo run -p render-cli -- instrument subtractive --midi riff.mid --out riff.wav
 //!     cargo run -p render-cli -- demo-midi --out demo.mid
+//!     cargo run -p render-cli -- instrument vocoder --input voice.wav --out robot.wav
 //!     cargo run -p render-cli -- list
 //!     cargo run -p render-cli -- check some.wav
 
 mod analysis;
 mod clicks;
+mod input;
 mod pattern;
 mod song;
 
@@ -72,6 +74,11 @@ enum Command {
         /// channels are merged; the file's own tempo is used.
         #[arg(long, short)]
         midi: Option<PathBuf>,
+        /// Feed this WAV into the instrument's audio input, as if it were the mic (for
+        /// vocoders etc.). Mixed to mono and converted to --sample-rate if needed. The
+        /// render lasts until both the notes and the input have finished.
+        #[arg(long, short)]
+        input: Option<PathBuf>,
         /// Shift the notes up or down in semitones (e.g. -24 for bass sounds).
         #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
         transpose: i32,
@@ -122,13 +129,24 @@ fn main() -> ExitCode {
             id,
             preset,
             midi,
+            input,
             transpose,
             tempo,
             tail,
             sample_rate,
             out,
         } => load_song(midi.as_deref(), transpose, tempo).and_then(|song| {
-            render_instrument(&id, preset.as_deref(), &song, tail, sample_rate, &out)
+            let input = match input {
+                Some(path) => load_input(&path, sample_rate)?,
+                None => Vec::new(),
+            };
+            let opts = RenderOptions {
+                song: &song,
+                input: &input,
+                tail,
+                sample_rate,
+            };
+            render_instrument(&id, preset.as_deref(), &opts, &out)
         }),
         Command::DemoMidi {
             tempo,
@@ -229,6 +247,40 @@ fn load_song(midi: Option<&Path>, transpose: i32, tempo: Option<f64>) -> Result<
     Ok(song)
 }
 
+/// Read a WAV for `--input`: mono, at the render's sample rate.
+fn load_input(path: &Path, sample_rate: u32) -> Result<Vec<f32>, String> {
+    let (samples, file_rate, channels) = read_wav(path)?;
+    let mut mono = input::to_mono(&samples, channels as usize);
+    if file_rate != sample_rate {
+        eprintln!(
+            "note: converting {} from {file_rate} Hz to {sample_rate} Hz",
+            path.display()
+        );
+        mono = input::resample(&mono, file_rate, sample_rate);
+    }
+    let peak = mono.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    println!(
+        "Input {}: {:.1} s, {channels} ch{}, peak {:.1} dBFS",
+        path.display(),
+        mono.len() as f64 / sample_rate as f64,
+        if channels > 1 { " mixed to mono" } else { "" },
+        analysis::to_dbfs(peak)
+    );
+    if mono.iter().any(|s| !s.is_finite()) {
+        return Err(format!("{} contains NaN/inf samples", path.display()));
+    }
+    Ok(mono)
+}
+
+/// What to render, shared by every preset when rendering `--preset all`.
+struct RenderOptions<'a> {
+    song: &'a Song,
+    /// Mono input audio at `sample_rate`; empty = no input.
+    input: &'a [f32],
+    tail: f64,
+    sample_rate: u32,
+}
+
 fn write_demo_midi(tempo: f64, transpose: i32, out: &Path) -> Result<bool, String> {
     if !(tempo > 0.0 && tempo.is_finite()) {
         return Err(format!("invalid tempo {tempo}"));
@@ -245,9 +297,7 @@ fn write_demo_midi(tempo: f64, transpose: i32, out: &Path) -> Result<bool, Strin
 fn render_instrument(
     id: &str,
     preset: Option<&str>,
-    song: &Song,
-    tail: f64,
-    sample_rate: u32,
+    opts: &RenderOptions,
     out: &Path,
 ) -> Result<bool, String> {
     let info = instruments::find(id).ok_or_else(|| {
@@ -260,21 +310,25 @@ fn render_instrument(
         for p in info.presets {
             let file = out.join(format!("{}.wav", slug(p.name)));
             println!("\n=== {} / {} ===", info.name, p.name);
-            all_ok &= render_one(info, Some(p.name), song, tail, sample_rate, &file)?;
+            all_ok &= render_one(info, Some(p.name), opts, &file)?;
         }
         return Ok(all_ok);
     }
-    render_one(info, preset, song, tail, sample_rate, out)
+    render_one(info, preset, opts, out)
 }
 
 fn render_one(
     info: &InstrumentInfo,
     preset: Option<&str>,
-    song: &Song,
-    tail: f64,
-    sample_rate: u32,
+    opts: &RenderOptions,
     out: &Path,
 ) -> Result<bool, String> {
+    let RenderOptions {
+        song,
+        tail,
+        sample_rate,
+        ..
+    } = *opts;
     let mut inst = (info.create)(sample_rate as f32);
     match preset {
         // A saved preset file (e.g. from the app's presets folder).
@@ -321,9 +375,15 @@ fn render_one(
         .iter()
         .map(|&(t, e)| ((t * sr).round() as usize, e))
         .collect();
-    let last = events.last().map_or(0, |e| e.0);
+    let last = events.last().map_or(0, |e| e.0).max(opts.input.len());
     let total = last + (tail * sr) as usize;
     let mut audio = vec![0.0f32; total];
+    // Pad the input with silence to the full length, so the instrument sees input
+    // "connected" (non-empty) for the whole render, even after the file ends.
+    let mut input = opts.input.to_vec();
+    if !input.is_empty() {
+        input.resize(total, 0.0);
+    }
 
     // Play through the same `Host` the app's audio callback uses (so the sustain pedal
     // etc. behave identically), splitting blocks exactly at each event: sample-accurate.
@@ -347,7 +407,12 @@ fn render_one(
             }
             let until = events.get(next).map_or(total, |e| e.0.min(total));
             let end = (pos + BLOCK).min(until).max(pos + 1).min(total);
-            host.process(&mut audio[pos..end], 1);
+            let block_in = if input.is_empty() {
+                &[][..]
+            } else {
+                &input[pos..end]
+            };
+            host.process_with_input(block_in, &mut audio[pos..end], 1);
             let voices = shared.active_voices.load(Ordering::Relaxed) as usize;
             peak_voices = peak_voices.max(voices);
             voice_samples += voices * (end - pos);
