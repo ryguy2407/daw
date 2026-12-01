@@ -63,7 +63,11 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 4 done: FM synth + 8-bit vocoder with live input)
+### Current state (milestone 5 in progress: Session View)
+Milestone 5 plan: (1) transport + metronome ✅ (2) multiple tracks, each with its own instrument
+(3) MIDI clips + clip grid, quantised launch (next bar), scenes (4) record MIDI into clips (count-in,
+overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchpad / APC Mini).
+
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
   at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
   `Svf` (Cytomic TPT `lowpass` + unity-peak `bandpass`; `tick(x, &SvfCoeffs)` for fixed filters; state flushed
@@ -72,7 +76,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   arrives exactly on time: portamento), `FmOperator` (phase-mod sine + averaged feedback), `Noise` (xorshift
   white), `DcBlocker` (10 Hz one-pole HP; FM at integer ratios makes DC), `PitchDetector` (YIN on a
   low-passed, decimated ~12 kHz copy; fixed buffers; estimate every ~5 ms; `None` for silence/noise),
-  `Scale` (12-bit note mask) + `Quantizer` (snap to scale with hysteresis), `StreamResampler` (live linear
+  `Click` (1 ms fade-in sine blip, metronome), `Scale` (12-bit note mask) + `Quantizer` (snap to scale with hysteresis), `StreamResampler` (live linear
   rate conversion), `midi_to_hz`/`hz_to_midi`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`),
   `Preset` (key→value pairs, unspecified = default), `apply_preset`; `ParamDef::{to_normalized,from_normalized,format}`;
@@ -81,7 +85,11 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   `HostShared.garbage` (`Garbage` enum) to be freed by the UI; optional `InputSource` set by `Command::SetInput`:
   `Live` (rtrb ring buffer from a mic thread, adaptive jitter buffer: safety level doubles when dry, unused delay
   trimmed with a crossfade every 0.5 s, relaxes every 10 s) or `Loop` (WAV in memory); `input_peak`/`input_glitches`
-  atomics for the UI); `wav` (read/`read_mono` WAVs, shared by CLI and app); `preset_file::PresetFile` (JSON: format, instrument, name, params
+  atomics for the UI); `transport::Transport` (tempo, beats/bar, play from top/stop; counts whole samples
+  since the last tempo change and announces beats strictly in order via `advance(frames, on_beat(offset, n))`,
+  so beats are sample-accurate and never drift/skip/double) + `Metronome`, owned by the Host (runs even with no
+  instrument; `Command::{Play, Stop, SetTempo, SetBeatsPerBar, SetMetronome}`; `HostShared.{playing, beat}`
+  for display; `AtomicF64`); `wav` (read/`read_mono` WAVs, shared by CLI and app); `preset_file::PresetFile` (JSON: format, instrument, name, params
   key→value; load clamps, fills defaults, reports unknown keys); `AtomicF32`; `TestTone` + `ToneParams` (used by `render tone`).
 - `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
   New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
@@ -105,14 +113,16 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   default always first (ALSA in WSL omits it); stream errors split into fatal vs glitch counters. `midi.rs` (midir;
   note on/off, CC64 sustain, CC120/123), `knob.rs` (knob widget from `ParamDef`), `keys.rs` (Ableton-style QWERTY
   playing, Z/X octave), `presets.rs` (user presets in `directories` data dir `presets/<instrument>/*.json`),
-  `platform.rs` (all `#[cfg]` OS-specific code, e.g. open folder), `ui.rs` (device/MIDI pickers, instrument + preset pickers, auto knobs). UI keeps its own copy
+  `platform.rs` (all `#[cfg]` OS-specific code, e.g. open folder), `transport.rs` (top bar: play/stop + space,
+  BPM drag + tap tempo, beats/bar, metronome, bar.beat + beat lights; re-sent with `apply` when a new Host starts), `ui.rs` (device/MIDI pickers, instrument + preset pickers, auto knobs). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
 - `render-cli` (binary `render`): `render tone …`, `render instrument <id> [--preset name|file.json|all] [--midi file.mid]
   [--input file.wav] [--transpose n]` (`--input` = mono audio_in via `Host::process_with_input`, resampled by
   `input.rs`, padded to full length; demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
   timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
-  "ends silent" check), `render demo-midi --out x.mid`, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
+  "ends silent" check), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
+  lands within half a sample of its beat), `render demo-midi --out x.mid`, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
   with known pitches, plus `v.mid` chords; `voice.rs`), `render list`,
   `render check file.wav`; writes 32-bit float
   WAV, reads it back, checks silence/NaN/clipping/DC/clicks (`clicks.rs`: second-difference spikes 4x sharper than

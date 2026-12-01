@@ -4,6 +4,7 @@
 
 pub mod adsr;
 pub mod blep;
+pub mod click;
 pub mod crush;
 pub mod dc;
 pub mod fm;
@@ -19,6 +20,7 @@ pub mod svf;
 
 pub use adsr::Adsr;
 pub use blep::{BlepOsc, Waveform};
+pub use click::Click;
 pub use crush::Bitcrusher;
 pub use dc::DcBlocker;
 pub use fm::FmOperator;

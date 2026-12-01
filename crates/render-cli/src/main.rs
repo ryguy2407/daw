@@ -115,6 +115,21 @@ enum Command {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Render the metronome clicking through the engine's transport, and check every
+    /// click lands on its beat.
+    Metronome {
+        #[arg(long, default_value_t = 120.0)]
+        bpm: f64,
+        #[arg(long, default_value_t = 4)]
+        beats_per_bar: u32,
+        #[arg(long, default_value_t = 4)]
+        bars: u32,
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Output .wav file.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// List instruments, their parameters and presets.
     List,
     /// Analyse an existing WAV file with the same automatic checks.
@@ -164,6 +179,13 @@ fn main() -> ExitCode {
             out,
         } => write_demo_midi(tempo, transpose, &out),
         Command::TestVoice { sample_rate, out } => write_test_voice(sample_rate, &out),
+        Command::Metronome {
+            bpm,
+            beats_per_bar,
+            bars,
+            sample_rate,
+            out,
+        } => render_metronome(bpm, beats_per_bar, bars, sample_rate, &out),
         Command::List => {
             list();
             Ok(true)
@@ -232,6 +254,83 @@ fn render_tone(
     );
     // Check what's actually on disk, not just what's in memory.
     check_file(out, false)
+}
+
+/// Click through `bars` bars via the real `Host` transport, then check the file and the
+/// timing of every click.
+fn render_metronome(
+    bpm: f64,
+    beats_per_bar: u32,
+    bars: u32,
+    sample_rate: u32,
+    out: &Path,
+) -> Result<bool, String> {
+    if !(20.0..=999.0).contains(&bpm) {
+        return Err(format!("tempo {bpm} is outside 20-999 BPM"));
+    }
+    let beats = (bars * beats_per_bar.clamp(1, 16)) as usize;
+    let samples_per_beat = 60.0 / bpm * sample_rate as f64;
+    let play_len = (beats as f64 * samples_per_beat).round() as usize;
+    // Half a second of tail with the transport stopped, so the last click rings out.
+    let mut audio = vec![0.0f32; play_len + sample_rate as usize / 2];
+
+    let shared = HostShared::new();
+    let mut host = Host::new(None, shared.clone(), sample_rate as f32);
+    shared.send(engine::Command::SetTempo(bpm));
+    shared.send(engine::Command::SetBeatsPerBar(beats_per_bar));
+    shared.send(engine::Command::SetMetronome(true));
+    shared.send(engine::Command::Play);
+    let start = Instant::now();
+    assert_no_alloc::assert_no_alloc(|| {
+        // Odd block sizes, so clicks land mid-block and the sample accuracy is tested.
+        let mut pos = 0;
+        for size in [BLOCK, 333, 64, 1000].into_iter().cycle() {
+            if pos >= audio.len() {
+                break;
+            }
+            // Blocks stop at the end of the last bar, where the transport is stopped.
+            let limit = if pos < play_len {
+                play_len
+            } else {
+                audio.len()
+            };
+            let end = (pos + size).min(limit);
+            if pos == play_len {
+                shared.send(engine::Command::Stop);
+            }
+            host.process(&mut audio[pos..end], 1);
+            pos = end;
+        }
+    });
+    let elapsed = start.elapsed().as_secs_f64();
+    write_wav(out, &audio, sample_rate)?;
+    println!(
+        "Wrote {} ({bars} bars of {beats_per_bar} at {bpm} BPM; {:.0}x real time)",
+        out.display(),
+        audio.len() as f64 / sample_rate as f64 / elapsed.max(1e-9)
+    );
+
+    // Timing: each click should start exactly on its beat's sample.
+    let mut worst = 0.0f64;
+    let mut missing = 0;
+    for n in 0..beats {
+        let ideal = n as f64 * samples_per_beat;
+        let from = ideal.floor() as usize;
+        match audio[from..].iter().position(|&s| s != 0.0) {
+            Some(d) if (d as f64) < samples_per_beat / 2.0 => {
+                worst = worst.max(((from + d) as f64 - ideal).abs());
+            }
+            _ => missing += 1,
+        }
+    }
+    // Within half a sample = on the nearest sample to the ideal time.
+    let timing_ok = missing == 0 && worst <= 0.5 + 1e-6;
+    println!(
+        "  click timing: {beats} beats, {missing} missing, worst {:.2} samples off {}",
+        worst,
+        if timing_ok { "ok" } else { "FAIL" }
+    );
+    Ok(check_file(out, true)? && timing_ok)
 }
 
 /// What to play: the MIDI file if given, otherwise the demo pattern.

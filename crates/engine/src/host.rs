@@ -1,15 +1,17 @@
-//! Hosts one instrument on the audio thread, fed by a lock-free command queue.
+//! Hosts one instrument (plus the transport and metronome) on the audio thread, fed
+//! by a lock-free command queue.
 //!
 //! Any thread (UI, MIDI) can push [`Command`]s; the audio thread applies them at the
 //! start of each buffer. Nothing here blocks or allocates on the audio thread.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crossbeam_queue::ArrayQueue;
 
 use crate::input::InputSource;
-use crate::{AtomicF32, Instrument};
+use crate::transport::{Metronome, Transport};
+use crate::{AtomicF32, AtomicF64, Instrument};
 
 /// A message to the audio thread.
 pub enum Command {
@@ -36,6 +38,13 @@ pub enum Command {
     SetInstrument(Box<dyn Instrument>),
     /// Replace the audio input (None = no input). The old one comes back as garbage.
     SetInput(Option<InputSource>),
+    /// Start the transport from the top.
+    Play,
+    Stop,
+    /// Tempo in beats per minute.
+    SetTempo(f64),
+    SetBeatsPerBar(u32),
+    SetMetronome(bool),
 }
 
 /// Things the audio thread is done with, sent back to be freed elsewhere (freeing
@@ -57,6 +66,10 @@ pub struct HostShared {
     pub input_peak: AtomicF32,
     /// Count of live-input hiccups (ran dry / skipped ahead).
     pub input_glitches: AtomicU32,
+    /// Transport state, for display.
+    pub playing: AtomicBool,
+    /// Position in beats (updated once per buffer).
+    pub beat: AtomicF64,
 }
 
 impl HostShared {
@@ -67,6 +80,8 @@ impl HostShared {
             active_voices: AtomicU32::new(0),
             input_peak: AtomicF32::new(0.0),
             input_glitches: AtomicU32::new(0),
+            playing: AtomicBool::new(false),
+            beat: AtomicF64::new(0.0),
         })
     }
 
@@ -86,6 +101,8 @@ impl HostShared {
 const MAX_BLOCK: usize = 1024;
 /// Upper bound on commands handled per buffer, so a flood can't stall the audio.
 const MAX_COMMANDS_PER_BLOCK: usize = 256;
+/// Most beats that can start within one block (999 BPM at 8 kHz is ~2).
+const MAX_BEATS_PER_BLOCK: usize = 16;
 
 /// The audio-thread side. Create it off the audio thread, then move it into the
 /// audio callback.
@@ -100,6 +117,8 @@ pub struct Host {
     /// One chunk read from `input`.
     source_scratch: Vec<f32>,
     sample_rate: f32,
+    transport: Transport,
+    metronome: Metronome,
     pedal_down: bool,
     /// Notes released while the pedal was down, waiting for pedal-up.
     sustained: [bool; 128],
@@ -119,6 +138,8 @@ impl Host {
             input: None,
             source_scratch: vec![0.0; MAX_BLOCK],
             sample_rate,
+            transport: Transport::new(sample_rate),
+            metronome: Metronome::new(sample_rate),
             pedal_down: false,
             sustained: [false; 128],
         }
@@ -141,6 +162,11 @@ impl Host {
                         self.throw_away(Garbage::Input(old));
                     }
                 }
+                Command::Play => self.transport.play(),
+                Command::Stop => self.transport.stop(),
+                Command::SetTempo(bpm) => self.transport.set_bpm(bpm),
+                Command::SetBeatsPerBar(n) => self.transport.set_beats_per_bar(n),
+                Command::SetMetronome(on) => self.metronome.enabled = on,
                 cmd => {
                     let Some(inst) = self.instrument.as_mut() else {
                         continue;
@@ -173,7 +199,7 @@ impl Host {
                             self.sustained = [false; 128];
                             inst.reset();
                         }
-                        Command::SetInstrument(_) | Command::SetInput(_) => unreachable!(),
+                        _ => unreachable!("handled above"),
                     }
                 }
             }
@@ -225,13 +251,17 @@ impl Host {
     pub fn process_with_input(&mut self, input: &[f32], out: &mut [f32], channels: usize) {
         self.handle_commands();
         let channels = channels.max(1);
-        let Some(inst) = self.instrument.as_mut() else {
-            out.fill(0.0);
-            return;
-        };
         for (i, chunk) in out.chunks_mut(MAX_BLOCK * channels).enumerate() {
             let frames = chunk.len() / channels;
             let mono = &mut self.scratch[..frames];
+            let Some(inst) = self.instrument.as_mut() else {
+                mono.fill(0.0);
+                Self::add_clicks(&mut self.transport, &mut self.metronome, mono);
+                for (frame, &s) in chunk.chunks_exact_mut(channels).zip(mono.iter()) {
+                    frame.fill(s);
+                }
+                continue;
+            };
             let audio_in: &[f32] = if input.is_empty() {
                 &[]
             } else {
@@ -243,13 +273,42 @@ impl Host {
                 buf
             };
             inst.process(audio_in, mono);
+            Self::add_clicks(&mut self.transport, &mut self.metronome, mono);
             for (frame, &s) in chunk.chunks_exact_mut(channels).zip(mono.iter()) {
                 frame.fill(s);
             }
         }
+        let voices = self.instrument.as_ref().map_or(0, |i| i.active_voices());
         self.shared
             .active_voices
-            .store(inst.active_voices() as u32, Ordering::Relaxed);
+            .store(voices as u32, Ordering::Relaxed);
+        self.shared
+            .playing
+            .store(self.transport.playing(), Ordering::Relaxed);
+        self.shared.beat.set(self.transport.beat());
+    }
+
+    /// Move the transport on by one block and mix in metronome clicks, each starting on
+    /// the exact sample its beat falls on.
+    fn add_clicks(transport: &mut Transport, metronome: &mut Metronome, mono: &mut [f32]) {
+        // Collect beat positions in a fixed-size array (no allocation).
+        let mut beats = [(0usize, false); MAX_BEATS_PER_BLOCK];
+        let mut count = 0;
+        let per_bar = transport.beats_per_bar() as u64;
+        transport.advance(mono.len(), |offset, n| {
+            if count < MAX_BEATS_PER_BLOCK {
+                beats[count] = (offset, n % per_bar == 0);
+                count += 1;
+            }
+        });
+        let mut next = 0;
+        for (i, s) in mono.iter_mut().enumerate() {
+            while next < count && beats[next].0 == i {
+                metronome.trigger(beats[next].1);
+                next += 1;
+            }
+            *s += metronome.tick();
+        }
     }
 }
 
@@ -354,6 +413,42 @@ mod tests {
         assert_eq!(shared.garbage.len(), 1);
         shared.collect_garbage();
         assert!(shared.garbage.is_empty());
+    }
+
+    #[test]
+    fn metronome_clicks_on_the_beat_with_or_without_an_instrument() {
+        for inst in [
+            None,
+            Some(Box::new(Dummy { held: 0 }) as Box<dyn Instrument>),
+        ] {
+            let shared = HostShared::new();
+            let mut host = Host::new(inst, shared.clone(), 48_000.0);
+            shared.send(Command::SetTempo(240.0)); // a beat every 12 000 samples
+            shared.send(Command::SetMetronome(true));
+            shared.send(Command::Play);
+            let mut out = vec![0.0f32; 2 * 48_000];
+            for block in out.chunks_mut(2 * 300) {
+                host.process(block, 2);
+            }
+            assert!(shared.playing.load(Ordering::Relaxed));
+            assert!((shared.beat.get() - 4.0).abs() < 1e-6);
+            // Each click starts right on its beat: silent just before, sound just after.
+            for beat in 0..4 {
+                let at = beat * 12_000;
+                if at > 0 {
+                    assert_eq!(out[2 * (at - 1)], 0.0, "beat {beat} early");
+                }
+                let after = &out[2 * at..2 * (at + 100)];
+                assert!(after.iter().any(|s| s.abs() > 0.05), "beat {beat} missing");
+            }
+            shared.send(Command::Stop);
+            host.process(&mut out, 2);
+            assert!(!shared.playing.load(Ordering::Relaxed));
+            assert!(
+                out[2 * 12_000..].iter().all(|&s| s == 0.0),
+                "no clicks once stopped"
+            );
+        }
     }
 
     #[test]

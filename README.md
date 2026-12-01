@@ -69,6 +69,7 @@ cargo run -p render-cli -- demo-midi --out renders/demo.mid          # the demo 
 cargo run -p render-cli -- test-voice --out renders/voice.wav        # synthetic voice + voice.mid chords
 cargo run --release -p render-cli -- instrument vocoder --preset all --input renders/voice.wav --midi renders/voice.mid --out renders/vocoder
 cargo run --release -p render-cli -- instrument <id> --input voice.wav --out renders/robot.wav  # WAV as "mic" input
+cargo run -p render-cli -- metronome --bpm 120 --bars 4 --out renders/metronome.wav   # transport + click timing check
 cargo run -p render-cli -- check renders/tone.wav
 cargo run -p app --example list_devices   # diagnose audio devices (outputs, then records 1 s from the mic)
 cargo test -p app -- --ignored --nocapture  # live mic -> engine test (needs a mic)
@@ -88,6 +89,12 @@ The level meter should peak around -12 to -6 dB when you sing; adjust the vocode
 Gain knob if not. Live input adds ~10 ms of delay by default, and more if the mic delivers
 audio in uneven bursts (it adapts automatically). "Input hiccups" counts short gaps.
 WSL's mic is very bursty, so expect some there. Use the native Windows build for playing.
+
+## Transport
+
+The bar at the top: **Play/Stop** (or the space bar; play always starts from bar 1), tempo
+(drag the number, or click **Tap** in time), beats per bar, and the **Metronome** (accent on
+beat 1). The lights show the current beat.
 
 ## Presets
 

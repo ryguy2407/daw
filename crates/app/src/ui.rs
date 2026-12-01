@@ -11,6 +11,7 @@ use crate::audio::{self, AudioDevice, AudioOutput};
 use crate::input::InputPanel;
 use crate::knob::knob;
 use crate::presets::{self, UserPreset};
+use crate::transport::TransportPanel;
 use crate::{keys, midi, platform};
 
 /// Which preset is loaded: a built-in one or one saved to disk.
@@ -42,6 +43,8 @@ pub struct DawApp {
 
     /// Audio input (mic or looped WAV) for instruments like the vocoder.
     input: InputPanel,
+    /// Play/stop, tempo, metronome.
+    transport: TransportPanel,
 
     // Instrument. The UI keeps its own copy of every parameter value; the audio
     // thread's instrument is only ever changed by sending commands.
@@ -78,6 +81,7 @@ impl DawApp {
             midi: None,
             midi_error: None,
             input: InputPanel::new(),
+            transport: TransportPanel::new(),
             instrument,
             params: &[],
             preset: None,
@@ -129,8 +133,10 @@ impl DawApp {
         });
         match result {
             Ok(out) => {
-                // The new Host starts with no input: hand it the current one again.
+                // The new Host starts afresh: hand it the current input and transport
+                // settings again.
                 self.input.apply(&self.shared, Some(out.sample_rate));
+                self.transport.apply(&self.shared);
                 self.output = Some(out);
                 self.error = None;
             }
@@ -548,6 +554,11 @@ impl eframe::App for DawApp {
         // Redraw a few times a second so the voice count stays current.
         ctx.request_repaint_after(Duration::from_millis(100));
 
+        egui::Panel::top("transport").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.transport.ui(ui, &self.shared);
+            ui.add_space(2.0);
+        });
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.device_section(ui);
