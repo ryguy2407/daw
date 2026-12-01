@@ -2,11 +2,14 @@
 //!
 //!     cargo run -p render-cli -- tone --freq 440 --out tone.wav
 //!     cargo run -p render-cli -- instrument subtractive --preset "Fat Bass" --out bass.wav
+//!     cargo run -p render-cli -- instrument subtractive --midi riff.mid --out riff.wav
+//!     cargo run -p render-cli -- demo-midi --out demo.mid
 //!     cargo run -p render-cli -- list
 //!     cargo run -p render-cli -- check some.wav
 
 mod analysis;
 mod pattern;
+mod song;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -16,8 +19,9 @@ use std::time::Instant;
 
 use analysis::Report;
 use clap::{Parser, Subcommand};
-use engine::{PresetFile, TestTone, ToneParams, Unit, apply_preset};
+use engine::{Host, HostShared, PresetFile, TestTone, ToneParams, Unit, apply_preset};
 use instruments::{INSTRUMENTS, InstrumentInfo};
+use song::{Event, Song};
 
 // Same allocation checker as the app: rendering runs the exact code the audio thread
 // runs, so if it allocates, debug renders abort here too and we catch it in WSL/CI.
@@ -54,7 +58,7 @@ enum Command {
         #[arg(long, short)]
         out: PathBuf,
     },
-    /// Render an instrument playing the built-in demo pattern.
+    /// Render an instrument playing a MIDI file, or the built-in demo pattern.
     Instrument {
         /// Instrument id (see `render list`).
         id: String,
@@ -63,17 +67,33 @@ enum Command {
         /// Without it, the instrument's default settings are used.
         #[arg(long, short)]
         preset: Option<String>,
-        /// Shift the pattern up or down in semitones (e.g. -24 for bass sounds).
+        /// Play this MIDI file (.mid) instead of the demo pattern. All tracks and
+        /// channels are merged; the file's own tempo is used.
+        #[arg(long, short)]
+        midi: Option<PathBuf>,
+        /// Shift the notes up or down in semitones (e.g. -24 for bass sounds).
         #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
         transpose: i32,
-        #[arg(long, default_value_t = 120.0)]
-        tempo: f64,
+        /// Tempo of the demo pattern in BPM [default: 120].
+        #[arg(long)]
+        tempo: Option<f64>,
         /// Silence after the last note, for the release to finish.
         #[arg(long, default_value_t = 2.5)]
         tail: f64,
         #[arg(long, default_value_t = 48_000)]
         sample_rate: u32,
         /// Output WAV file (or directory, with --preset all).
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// Write the demo pattern as a MIDI file, to open in other music software or
+    /// use as a starting point for your own test riffs.
+    DemoMidi {
+        #[arg(long, default_value_t = 120.0)]
+        tempo: f64,
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        transpose: i32,
+        /// Output .mid file.
         #[arg(long, short)]
         out: PathBuf,
     },
@@ -100,20 +120,20 @@ fn main() -> ExitCode {
         Command::Instrument {
             id,
             preset,
+            midi,
             transpose,
             tempo,
             tail,
             sample_rate,
             out,
-        } => render_instrument(
-            &id,
-            preset.as_deref(),
-            transpose,
+        } => load_song(midi.as_deref(), transpose, tempo).and_then(|song| {
+            render_instrument(&id, preset.as_deref(), &song, tail, sample_rate, &out)
+        }),
+        Command::DemoMidi {
             tempo,
-            tail,
-            sample_rate,
-            &out,
-        ),
+            transpose,
+            out,
+        } => write_demo_midi(tempo, transpose, &out),
         Command::List => {
             list();
             Ok(true)
@@ -184,11 +204,47 @@ fn render_tone(
     check_file(out, false)
 }
 
+/// What to play: the MIDI file if given, otherwise the demo pattern.
+fn load_song(midi: Option<&Path>, transpose: i32, tempo: Option<f64>) -> Result<Song, String> {
+    let Some(path) = midi else {
+        let notes = pattern::demo(transpose);
+        return Ok(Song::from_pattern(&notes, tempo.unwrap_or(120.0)));
+    };
+    if tempo.is_some() {
+        eprintln!("warning: --tempo is ignored with --midi (the file sets its own tempo)");
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let song =
+        Song::from_midi(&bytes, transpose).map_err(|e| format!("{}: {e}", path.display()))?;
+    for w in &song.warnings {
+        eprintln!("warning: {w}");
+    }
+    println!(
+        "Loaded {}: {} notes, {:.1} s",
+        path.display(),
+        song.notes,
+        song.length()
+    );
+    Ok(song)
+}
+
+fn write_demo_midi(tempo: f64, transpose: i32, out: &Path) -> Result<bool, String> {
+    if !(tempo > 0.0 && tempo.is_finite()) {
+        return Err(format!("invalid tempo {tempo}"));
+    }
+    let bytes = song::pattern_to_midi(&pattern::demo(transpose), tempo);
+    if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(out, bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+    println!("Wrote {} (demo pattern at {tempo} BPM)", out.display());
+    Ok(true)
+}
+
 fn render_instrument(
     id: &str,
     preset: Option<&str>,
-    transpose: i32,
-    tempo: f64,
+    song: &Song,
     tail: f64,
     sample_rate: u32,
     out: &Path,
@@ -203,26 +259,17 @@ fn render_instrument(
         for p in info.presets {
             let file = out.join(format!("{}.wav", slug(p.name)));
             println!("\n=== {} / {} ===", info.name, p.name);
-            all_ok &= render_one(
-                info,
-                Some(p.name),
-                transpose,
-                tempo,
-                tail,
-                sample_rate,
-                &file,
-            )?;
+            all_ok &= render_one(info, Some(p.name), song, tail, sample_rate, &file)?;
         }
         return Ok(all_ok);
     }
-    render_one(info, preset, transpose, tempo, tail, sample_rate, out)
+    render_one(info, preset, song, tail, sample_rate, out)
 }
 
 fn render_one(
     info: &InstrumentInfo,
     preset: Option<&str>,
-    transpose: i32,
-    tempo: f64,
+    song: &Song,
     tail: f64,
     sample_rate: u32,
     out: &Path,
@@ -266,28 +313,22 @@ fn render_one(
         None => {}
     }
 
-    // Turn the pattern into sample-accurate note on/off events, sorted by time.
-    let samples_per_beat = 60.0 / tempo * sample_rate as f64;
-    let notes = pattern::demo(transpose);
-    let mut events: Vec<(usize, bool, u8, f32)> = Vec::new(); // (time, is_on, note, vel)
-    for n in &notes {
-        events.push((
-            (n.start * samples_per_beat) as usize,
-            true,
-            n.note,
-            n.velocity,
-        ));
-        let end = ((n.start + n.length) * samples_per_beat) as usize;
-        events.push((end, false, n.note, 0.0));
-    }
-    // At equal times, note-offs (false) sort before note-ons (true).
-    events.sort_by_key(|&(t, on, _, _)| (t, on));
+    // Seconds -> sample positions. Rounding keeps events exactly where the file says.
+    let sr = sample_rate as f64;
+    let events: Vec<(usize, Event)> = song
+        .events
+        .iter()
+        .map(|&(t, e)| ((t * sr).round() as usize, e))
+        .collect();
     let last = events.last().map_or(0, |e| e.0);
-    let total = last + (tail * sample_rate as f64) as usize;
+    let total = last + (tail * sr) as usize;
     let mut audio = vec![0.0f32; total];
 
-    // Render in blocks of at most BLOCK samples, split exactly at each event, the
-    // same way the app will feed MIDI to the audio thread.
+    // Play through the same `Host` the app's audio callback uses (so the sustain pedal
+    // etc. behave identically), splitting blocks exactly at each event: sample-accurate.
+    let max_voices = inst.max_voices();
+    let shared = HostShared::new();
+    let mut host = Host::new(Some(inst), shared.clone(), sample_rate as f32);
     let mut voice_samples = 0usize;
     let mut peak_voices = 0;
     let start = Instant::now();
@@ -296,18 +337,17 @@ fn render_one(
         let mut next = 0;
         while pos < total {
             while next < events.len() && events[next].0 <= pos {
-                let (_, on, note, vel) = events[next];
-                if on {
-                    inst.note_on(note, vel);
-                } else {
-                    inst.note_off(note);
-                }
+                shared.send(match events[next].1 {
+                    Event::NoteOn { note, velocity } => engine::Command::NoteOn { note, velocity },
+                    Event::NoteOff { note } => engine::Command::NoteOff { note },
+                    Event::Sustain(down) => engine::Command::Sustain(down),
+                });
                 next += 1;
             }
             let until = events.get(next).map_or(total, |e| e.0.min(total));
             let end = (pos + BLOCK).min(until).max(pos + 1).min(total);
-            inst.process(&[], &mut audio[pos..end]);
-            let voices = inst.active_voices();
+            host.process(&mut audio[pos..end], 1);
+            let voices = shared.active_voices.load(Ordering::Relaxed) as usize;
             peak_voices = peak_voices.max(voices);
             voice_samples += voices * (end - pos);
             pos = end;
@@ -321,7 +361,7 @@ fn render_one(
     println!(
         "Wrote {} ({seconds:.1} s, {} notes, preset: {})",
         out.display(),
-        notes.len(),
+        song.notes,
         preset.unwrap_or("(defaults)")
     );
     println!(
@@ -329,7 +369,7 @@ fn render_one(
          ~{:.3}% of one core per voice{}",
         elapsed * 1000.0,
         seconds / elapsed.max(1e-9),
-        inst.max_voices(),
+        max_voices,
         100.0 * elapsed / voice_seconds.max(1e-9),
         if cfg!(debug_assertions) {
             " (debug build)"

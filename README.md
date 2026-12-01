@@ -64,6 +64,8 @@ cargo run --release -p app                # optimised build
 cargo run -p render-cli -- tone --freq 440 --volume -12 --seconds 2 --out renders/tone.wav
 cargo run -p render-cli -- list                                  # instruments, params, presets
 cargo run --release -p render-cli -- instrument subtractive --preset all --out renders/subtractive
+cargo run --release -p render-cli -- instrument subtractive --preset Pluck --midi riff.mid --out renders/riff.wav
+cargo run -p render-cli -- demo-midi --out renders/demo.mid          # the demo pattern as a .mid
 cargo run -p render-cli -- check renders/tone.wav
 cargo run -p app --example list_devices   # diagnose audio devices
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
@@ -80,6 +82,13 @@ Save sounds with **Save preset…** in the app. They're JSON files in your user 
 
 To share a sound, send the `.json` file; the receiver drops it into the same folder and presses
 **Reload**. Render one with `render instrument subtractive --preset path/to/file.json --out x.wav`.
+
+## MIDI files
+
+`--midi file.mid` plays any standard MIDI file (format 0, 1 or 2) instead of the demo pattern.
+All tracks and channels are merged onto the one instrument; the file's tempo changes are
+followed; the sustain pedal (CC64) works. Export a riff from any DAW or notation app
+(MuseScore, Ableton, Reaper…) as `.mid` and drop it in the repo or `renders/`.
 
 Rendered WAVs go in `renders/` (git-ignored). From Windows, open them via
 `\\wsl$\Ubuntu\home\<user>\projects\daw\renders`, or run `explorer.exe renders` in WSL.

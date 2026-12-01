@@ -49,6 +49,13 @@ jobs:
       - name: Render test tone and check it
         run: cargo run -p render-cli -- tone --freq 440 --out renders/tone-${{ runner.os }}.wav
 
+      # Round trip: write the demo as a .mid, then play it through the synth (debug build,
+      # so this also proves the instrument + host don't allocate on the audio path).
+      - name: Write demo MIDI file
+        run: cargo run -p render-cli -- demo-midi --out renders/demo.mid
+      - name: Render the MIDI file and check it
+        run: cargo run -p render-cli -- instrument subtractive --preset Pluck --midi renders/demo.mid --out renders/demo-${{ runner.os }}.wav
+
       - uses: actions/upload-artifact@v7
         with:
           name: renders-${{ runner.os }}

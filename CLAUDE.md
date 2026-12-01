@@ -63,7 +63,7 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 2b)
+### Current state (milestone 3, in progress)
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (linear attack, exp decay/release timed to -60 dB,
   every stage starts from the current level), `Svf` (Cytomic TPT low-pass), `Smoother`, `midi_to_hz`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`),
@@ -83,8 +83,10 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   `platform.rs` (all `#[cfg]` OS-specific code, e.g. open folder), `ui.rs` (device/MIDI pickers, instrument + preset pickers, auto knobs). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
-- `render-cli` (binary `render`): `render tone …`, `render instrument <id> [--preset name|file.json|all] [--transpose n]`
-  (built-in demo pattern, sample-accurate events, CPU per voice, "ends silent" check), `render list`,
+- `render-cli` (binary `render`): `render tone …`, `render instrument <id> [--preset name|file.json|all] [--midi file.mid]
+  [--transpose n]` (demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
+  timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
+  "ends silent" check), `render demo-midi --out x.mid`, `render list`,
   `render check file.wav`; writes 32-bit float
   WAV, reads it back, checks silence/NaN/clipping/DC; exits 1 on failure. Render loop runs under
   `assert_no_alloc` in debug builds (CI runs it on all three OSes).

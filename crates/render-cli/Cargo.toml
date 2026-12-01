@@ -13,5 +13,6 @@ path = "src/main.rs"
 engine.workspace = true
 instruments.workspace = true
 hound.workspace = true
+midly.workspace = true
 clap.workspace = true
 assert_no_alloc.workspace = true
