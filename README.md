@@ -10,7 +10,8 @@ A personal, Ableton Live–style DAW written in Rust. See `CLAUDE.md` for the de
 | `crates/engine` | Audio engine: no UI or device code |
 | `crates/app` | The `daw` program: egui window + cpal audio output |
 | `crates/render-cli` | The `render` program: offline rendering to WAV + automatic checks |
-| `crates/instruments`, `crates/effects` | Placeholders for now |
+| `crates/instruments` | Built-in instruments + registry |
+| `crates/effects` | Placeholder for now |
 
 ## Linux / WSL (Ubuntu)
 
@@ -61,6 +62,8 @@ PipeWire provides the ALSA default device, so no extra audio setup is needed.
 cargo run -p app                          # the DAW window (debug: checks for audio-thread allocations)
 cargo run --release -p app                # optimised build
 cargo run -p render-cli -- tone --freq 440 --volume -12 --seconds 2 --out renders/tone.wav
+cargo run -p render-cli -- list                                  # instruments, params, presets
+cargo run --release -p render-cli -- instrument subtractive --preset all --out renders/subtractive
 cargo run -p render-cli -- check renders/tone.wav
 cargo run -p app --example list_devices   # diagnose audio devices
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace

@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 engine.workspace = true
+instruments.workspace = true
 hound.workspace = true
 clap.workspace = true
 assert_no_alloc.workspace = true

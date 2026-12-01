@@ -63,13 +63,21 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 1)
-- `dsp`: `SineOsc` (phase accumulator), `Smoother` (one-pole, snaps when f32 steps stall).
-- `engine`: `AtomicF32` for lock-free UI→audio params; `TestTone` + `ToneParams` (`Arc`, all atomics).
+### Current state (milestone 2a)
+- `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (linear attack, exp decay/release timed to -60 dB,
+  every stage starts from the current level), `Svf` (Cytomic TPT low-pass), `Smoother`, `midi_to_hz`.
+- `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`),
+  `Preset` (key→value pairs, unspecified = default), `apply_preset`; `AtomicF32`; `TestTone` + `ToneParams`.
+- `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
+  New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
+  2 detuned osc → SVF with filter env → amp ADSR; voice steal = retrigger in place (phase/filter/level continuous).
+  Factory presets live in code for now; file-based presets come later.
 - `app` (binary `daw`): `audio.rs` wraps cpal; lists devices with the host default always first
   (ALSA in WSL omits it from the device list); stream errors split into fatal vs glitch counters.
   `examples/list_devices.rs` diagnoses audio setups.
-- `render-cli` (binary `render`): `render tone …` and `render check file.wav`; writes 32-bit float
+- `render-cli` (binary `render`): `render tone …`, `render instrument <id> [--preset name|all] [--transpose n]`
+  (built-in demo pattern, sample-accurate events, CPU per voice, "ends silent" check), `render list`,
+  `render check file.wav`; writes 32-bit float
   WAV, reads it back, checks silence/NaN/clipping/DC; exits 1 on failure. Render loop runs under
   `assert_no_alloc` in debug builds (CI runs it on all three OSes).
 - Using cpal 0.18: device name is `device.to_string()`, ids via `device.id()`, errors are `cpal::Error` with `.kind()`.

@@ -1,9 +1,31 @@
-//! Reusable DSP building blocks: oscillators, smoothers, (later) envelopes, filters, LFOs.
+//! Reusable DSP building blocks: oscillators, envelopes, filters, smoothers.
 //!
 //! Everything here is real-time safe: no allocation, no locks, no I/O.
 
+pub mod adsr;
+pub mod blep;
 pub mod osc;
 pub mod smooth;
+pub mod svf;
 
+pub use adsr::Adsr;
+pub use blep::{BlepOsc, Waveform};
 pub use osc::SineOsc;
 pub use smooth::Smoother;
+pub use svf::Svf;
+
+/// MIDI note number to frequency in Hz (A4 = note 69 = 440 Hz; 12 notes per octave).
+#[inline]
+pub fn midi_to_hz(note: f32) -> f32 {
+    440.0 * 2f32.powf((note - 69.0) / 12.0)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn midi_to_hz_reference_notes() {
+        assert!((super::midi_to_hz(69.0) - 440.0).abs() < 1e-3);
+        assert!((super::midi_to_hz(60.0) - 261.626).abs() < 1e-2);
+        assert!((super::midi_to_hz(57.0) - 220.0).abs() < 1e-3);
+    }
+}

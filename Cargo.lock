@@ -1774,6 +1774,10 @@ dependencies = [
 [[package]]
 name = "instruments"
 version = "0.1.0"
+dependencies = [
+ "dsp",
+ "engine",
+]
 
 [[package]]
 name = "is_terminal_polyfill"
@@ -2965,6 +2969,7 @@ dependencies = [
  "clap",
  "engine",
  "hound",
+ "instruments",
 ]
 
 [[package]]

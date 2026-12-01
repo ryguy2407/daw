@@ -1,9 +1,12 @@
 //! Offline renderer: produces WAV files so sounds can be checked without live audio.
 //!
 //!     cargo run -p render-cli -- tone --freq 440 --out tone.wav
+//!     cargo run -p render-cli -- instrument subtractive --preset "Fat Bass" --out bass.wav
+//!     cargo run -p render-cli -- list
 //!     cargo run -p render-cli -- check some.wav
 
 mod analysis;
+mod pattern;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -13,7 +16,8 @@ use std::time::Instant;
 
 use analysis::Report;
 use clap::{Parser, Subcommand};
-use engine::{TestTone, ToneParams};
+use engine::{TestTone, ToneParams, Unit, apply_preset};
+use instruments::{INSTRUMENTS, InstrumentInfo};
 
 // Same allocation checker as the app: rendering runs the exact code the audio thread
 // runs, so if it allocates, debug renders abort here too and we catch it in WSL/CI.
@@ -50,8 +54,37 @@ enum Command {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Render an instrument playing the built-in demo pattern.
+    Instrument {
+        /// Instrument id (see `render list`).
+        id: String,
+        /// Preset name, or "all" to render every preset into the --out directory.
+        /// Without it, the instrument's default settings are used.
+        #[arg(long, short)]
+        preset: Option<String>,
+        /// Shift the pattern up or down in semitones (e.g. -24 for bass sounds).
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        transpose: i32,
+        #[arg(long, default_value_t = 120.0)]
+        tempo: f64,
+        /// Silence after the last note, for the release to finish.
+        #[arg(long, default_value_t = 2.5)]
+        tail: f64,
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Output WAV file (or directory, with --preset all).
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// List instruments, their parameters and presets.
+    List,
     /// Analyse an existing WAV file with the same automatic checks.
-    Check { file: PathBuf },
+    Check {
+        file: PathBuf,
+        /// Also check that the last 100 ms is silent.
+        #[arg(long)]
+        expect_silent_end: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -63,7 +96,31 @@ fn main() -> ExitCode {
             sample_rate,
             out,
         } => render_tone(freq, volume, seconds, sample_rate, &out),
-        Command::Check { file } => check_file(&file),
+        Command::Instrument {
+            id,
+            preset,
+            transpose,
+            tempo,
+            tail,
+            sample_rate,
+            out,
+        } => render_instrument(
+            &id,
+            preset.as_deref(),
+            transpose,
+            tempo,
+            tail,
+            sample_rate,
+            &out,
+        ),
+        Command::List => {
+            list();
+            Ok(true)
+        }
+        Command::Check {
+            file,
+            expect_silent_end,
+        } => check_file(&file, expect_silent_end),
     };
     // `ExitCode` lets scripts and CI tell pass (0) from fail (1).
     match result {
@@ -123,12 +180,194 @@ fn render_tone(
         }
     );
     // Check what's actually on disk, not just what's in memory.
-    check_file(out)
+    check_file(out, false)
 }
 
-fn check_file(path: &Path) -> Result<bool, String> {
+fn render_instrument(
+    id: &str,
+    preset: Option<&str>,
+    transpose: i32,
+    tempo: f64,
+    tail: f64,
+    sample_rate: u32,
+    out: &Path,
+) -> Result<bool, String> {
+    let info = instruments::find(id).ok_or_else(|| {
+        let ids: Vec<_> = INSTRUMENTS.iter().map(|i| i.id).collect();
+        format!("unknown instrument '{id}'. Available: {}", ids.join(", "))
+    })?;
+
+    if preset.is_some_and(|p| p.eq_ignore_ascii_case("all")) {
+        let mut all_ok = true;
+        for p in info.presets {
+            let file = out.join(format!("{}.wav", slug(p.name)));
+            println!("\n=== {} / {} ===", info.name, p.name);
+            all_ok &= render_one(
+                info,
+                Some(p.name),
+                transpose,
+                tempo,
+                tail,
+                sample_rate,
+                &file,
+            )?;
+        }
+        return Ok(all_ok);
+    }
+    render_one(info, preset, transpose, tempo, tail, sample_rate, out)
+}
+
+fn render_one(
+    info: &InstrumentInfo,
+    preset: Option<&str>,
+    transpose: i32,
+    tempo: f64,
+    tail: f64,
+    sample_rate: u32,
+    out: &Path,
+) -> Result<bool, String> {
+    let mut inst = (info.create)(sample_rate as f32);
+    if let Some(name) = preset {
+        let p = info
+            .presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name) || slug(p.name) == slug(name))
+            .ok_or_else(|| {
+                let names: Vec<_> = info.presets.iter().map(|p| p.name).collect();
+                format!("unknown preset '{name}'. Available: {}", names.join(", "))
+            })?;
+        let unknown = apply_preset(inst.as_mut(), p);
+        if !unknown.is_empty() {
+            return Err(format!(
+                "preset '{}' has unknown params {unknown:?}",
+                p.name
+            ));
+        }
+    }
+
+    // Turn the pattern into sample-accurate note on/off events, sorted by time.
+    let samples_per_beat = 60.0 / tempo * sample_rate as f64;
+    let notes = pattern::demo(transpose);
+    let mut events: Vec<(usize, bool, u8, f32)> = Vec::new(); // (time, is_on, note, vel)
+    for n in &notes {
+        events.push((
+            (n.start * samples_per_beat) as usize,
+            true,
+            n.note,
+            n.velocity,
+        ));
+        let end = ((n.start + n.length) * samples_per_beat) as usize;
+        events.push((end, false, n.note, 0.0));
+    }
+    // At equal times, note-offs (false) sort before note-ons (true).
+    events.sort_by_key(|&(t, on, _, _)| (t, on));
+    let last = events.last().map_or(0, |e| e.0);
+    let total = last + (tail * sample_rate as f64) as usize;
+    let mut audio = vec![0.0f32; total];
+
+    // Render in blocks of at most BLOCK samples, split exactly at each event, the
+    // same way the app will feed MIDI to the audio thread.
+    let mut voice_samples = 0usize;
+    let mut peak_voices = 0;
+    let start = Instant::now();
+    assert_no_alloc::assert_no_alloc(|| {
+        let mut pos = 0;
+        let mut next = 0;
+        while pos < total {
+            while next < events.len() && events[next].0 <= pos {
+                let (_, on, note, vel) = events[next];
+                if on {
+                    inst.note_on(note, vel);
+                } else {
+                    inst.note_off(note);
+                }
+                next += 1;
+            }
+            let until = events.get(next).map_or(total, |e| e.0.min(total));
+            let end = (pos + BLOCK).min(until).max(pos + 1).min(total);
+            inst.process(&[], &mut audio[pos..end]);
+            let voices = inst.active_voices();
+            peak_voices = peak_voices.max(voices);
+            voice_samples += voices * (end - pos);
+            pos = end;
+        }
+    });
+    let elapsed = start.elapsed().as_secs_f64();
+
+    write_wav(out, &audio, sample_rate)?;
+    let seconds = total as f64 / sample_rate as f64;
+    let voice_seconds = voice_samples as f64 / sample_rate as f64;
+    println!(
+        "Wrote {} ({seconds:.1} s, {} notes, preset: {})",
+        out.display(),
+        notes.len(),
+        preset.unwrap_or("(defaults)")
+    );
+    println!(
+        "CPU: {:.1} ms for {seconds:.1} s = {:.0}x real time; peak {peak_voices}/{} voices; \
+         ~{:.3}% of one core per voice{}",
+        elapsed * 1000.0,
+        seconds / elapsed.max(1e-9),
+        inst.max_voices(),
+        100.0 * elapsed / voice_seconds.max(1e-9),
+        if cfg!(debug_assertions) {
+            " (debug build)"
+        } else {
+            ""
+        }
+    );
+    check_file(out, true)
+}
+
+fn list() {
+    for info in INSTRUMENTS {
+        let inst = (info.create)(48_000.0);
+        println!(
+            "{}  ({}, {} voices)\n  {}",
+            info.id,
+            info.name,
+            inst.max_voices(),
+            info.description
+        );
+        println!("  Parameters:");
+        for p in inst.params() {
+            let unit = match p.unit {
+                Unit::Choice(labels) => labels.join("/"),
+                Unit::Hz => "Hz".into(),
+                Unit::Ms => "ms".into(),
+                Unit::Db => "dB".into(),
+                Unit::Percent => "0-1".into(),
+                Unit::Cents => "cents".into(),
+                Unit::None => String::new(),
+            };
+            println!(
+                "    {:<12} {:<13} {} .. {} (default {}) {unit}",
+                p.key, p.name, p.min, p.max, p.default
+            );
+        }
+        println!("  Presets:");
+        for p in info.presets {
+            println!("    {}", p.name);
+        }
+    }
+}
+
+/// "Fat Bass" -> "fat-bass", for file names.
+fn slug(name: &str) -> String {
+    name.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+fn check_file(path: &Path, expect_silent_end: bool) -> Result<bool, String> {
     let (samples, sample_rate, channels) = read_wav(path)?;
-    let report = Report::analyse(&samples);
+    let report = if expect_silent_end {
+        Report::analyse_with_tail(&samples, sample_rate * channels as u32)
+    } else {
+        Report::analyse(&samples)
+    };
     println!(
         "Checks for {} ({:.2} s, {sample_rate} Hz, {channels} ch):",
         path.display(),

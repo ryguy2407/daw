@@ -6,3 +6,5 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+dsp.workspace = true
+engine.workspace = true

@@ -1,8 +1,11 @@
 //! Audio engine: everything that makes sound, with no UI code and no audio-device code.
-//! Right now that is just the test tone. Transport, clips and the mixer come later.
+//! The `Instrument` trait lives here so the engine can host any instrument without
+//! knowing about specific ones. Transport, clips and the mixer come later.
 
+pub mod instrument;
 pub mod params;
 pub mod tone;
 
+pub use instrument::{Curve, Instrument, ParamDef, Preset, Unit, apply_preset, param_index};
 pub use params::AtomicF32;
 pub use tone::{TestTone, ToneParams};

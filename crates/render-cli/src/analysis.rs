@@ -17,6 +17,9 @@ pub struct Report {
     pub non_finite: usize,
     /// Samples at or above full scale (|x| >= 1.0), which would distort.
     pub clipped: usize,
+    /// RMS of the final 100 ms, when the render is expected to end in silence
+    /// (catches stuck notes and releases that never finish).
+    pub tail_rms: Option<f32>,
 }
 
 /// Convert a linear amplitude to decibels relative to full scale (1.0 = 0 dBFS).
@@ -29,6 +32,17 @@ pub fn to_dbfs(x: f32) -> f32 {
 }
 
 impl Report {
+    /// Like `analyse`, plus an "ends silent" check on the last 100 ms.
+    pub fn analyse_with_tail(samples: &[f32], sample_rate: u32) -> Self {
+        let tail_len = (sample_rate as usize / 10).min(samples.len());
+        let tail = &samples[samples.len() - tail_len..];
+        let tail_sq: f64 = tail.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        Self {
+            tail_rms: Some((tail_sq / tail_len.max(1) as f64).sqrt() as f32),
+            ..Self::analyse(samples)
+        }
+    }
+
     pub fn analyse(samples: &[f32]) -> Self {
         let mut peak = 0.0f32;
         let mut sum = 0.0f64;
@@ -55,12 +69,13 @@ impl Report {
             dc_offset: (sum / n) as f32,
             non_finite,
             clipped,
+            tail_rms: None,
         }
     }
 
     /// Each check as (name, passed, detail).
     pub fn checks(&self) -> Vec<(&'static str, bool, String)> {
-        vec![
+        let mut checks = vec![
             (
                 "not silent",
                 to_dbfs(self.rms) > SILENCE_DBFS,
@@ -85,7 +100,15 @@ impl Report {
                 self.dc_offset.abs() < MAX_DC_OFFSET,
                 format!("mean {:+.5}", self.dc_offset),
             ),
-        ]
+        ];
+        if let Some(tail) = self.tail_rms {
+            checks.push((
+                "ends silent",
+                to_dbfs(tail) < SILENCE_DBFS,
+                format!("last 100 ms RMS {:.1} dBFS", to_dbfs(tail)),
+            ));
+        }
+        checks
     }
 
     pub fn passed(&self) -> bool {
@@ -139,6 +162,14 @@ mod tests {
         let r = Report::analyse(&sine(1.5));
         assert!(r.clipped > 0);
         assert!(!r.passed());
+    }
+
+    #[test]
+    fn detects_sound_at_the_end() {
+        let mut s = sine(0.5);
+        assert!(!Report::analyse_with_tail(&s, 48_000).passed());
+        s.extend(std::iter::repeat_n(0.0, 4800));
+        assert!(Report::analyse_with_tail(&s, 48_000).passed());
     }
 
     #[test]

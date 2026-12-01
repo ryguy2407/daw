@@ -1,1 +1,75 @@
-//! Placeholder: instruments (one module per instrument + a registry) arrive in milestone 2.
+//! Built-in instruments and the registry that lists them.
+//!
+//! To add an instrument: write `src/my_synth.rs` exposing a `pub const INFO`, then add
+//! `mod my_synth;` and `my_synth::INFO` below. No UI or engine changes needed.
+
+use engine::{Instrument, Preset};
+
+mod subtractive;
+
+/// Everything the app and render CLI need to know to offer an instrument.
+pub struct InstrumentInfo {
+    /// Stable id used on the command line and in project files.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    /// Builds a new instance at the given sample rate. `Box<dyn Instrument>` is a
+    /// heap-allocated value of *some* type implementing `Instrument`; callers don't
+    /// need to know which. Call this off the audio thread (it allocates).
+    pub create: fn(sample_rate: f32) -> Box<dyn Instrument>,
+    pub presets: &'static [Preset],
+}
+
+/// The registry: every built-in instrument.
+pub static INSTRUMENTS: &[InstrumentInfo] = &[subtractive::INFO];
+
+pub fn find(id: &str) -> Option<&'static InstrumentInfo> {
+    INSTRUMENTS.iter().find(|i| i.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::apply_preset;
+
+    /// Every preset of every instrument must only use real parameter keys and values
+    /// inside each parameter's range.
+    #[test]
+    fn presets_are_valid() {
+        for info in INSTRUMENTS {
+            let mut inst = (info.create)(48_000.0);
+            let params = inst.params();
+            for preset in info.presets {
+                let unknown = apply_preset(inst.as_mut(), preset);
+                assert!(
+                    unknown.is_empty(),
+                    "{}/{}: unknown {unknown:?}",
+                    info.id,
+                    preset.name
+                );
+                for &(key, v) in preset.values {
+                    let p = params.iter().find(|p| p.key == key).unwrap();
+                    assert!(
+                        (p.min..=p.max).contains(&v),
+                        "{}/{}: {key}={v} outside {}..={}",
+                        info.id,
+                        preset.name,
+                        p.min,
+                        p.max
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ids_are_unique() {
+        for (i, a) in INSTRUMENTS.iter().enumerate() {
+            assert!(
+                INSTRUMENTS[i + 1..].iter().all(|b| b.id != a.id),
+                "duplicate {}",
+                a.id
+            );
+        }
+    }
+}

@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 dsp = { path = "crates/dsp" }
 engine = { path = "crates/engine" }
+instruments = { path = "crates/instruments" }
 cpal = "0.18"
 eframe = "0.37"
 assert_no_alloc = "1.1"
