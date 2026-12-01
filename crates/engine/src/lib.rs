@@ -2,10 +2,12 @@
 //! The `Instrument` trait lives here so the engine can host any instrument without
 //! knowing about specific ones. Transport, clips and the mixer come later.
 
+pub mod host;
 pub mod instrument;
 pub mod params;
 pub mod tone;
 
+pub use host::{Command, Host, HostShared};
 pub use instrument::{Curve, Instrument, ParamDef, Preset, Unit, apply_preset, param_index};
 pub use params::AtomicF32;
 pub use tone::{TestTone, ToneParams};

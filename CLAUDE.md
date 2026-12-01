@@ -63,18 +63,24 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 2a)
+### Current state (milestone 2b)
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (linear attack, exp decay/release timed to -60 dB,
   every stage starts from the current level), `Svf` (Cytomic TPT low-pass), `Smoother`, `midi_to_hz`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`),
-  `Preset` (key→value pairs, unspecified = default), `apply_preset`; `AtomicF32`; `TestTone` + `ToneParams`.
+  `Preset` (key→value pairs, unspecified = default), `apply_preset`; `ParamDef::{to_normalized,from_normalized,format}`;
+  `host::Host` (audio-thread side: owns `Box<dyn Instrument>`, drains `Command`s from `HostShared.commands`
+  (crossbeam `ArrayQueue`, multi-producer: UI + MIDI), handles sustain pedal, sends swapped-out instruments back on
+  `HostShared.garbage` to be freed by the UI); `AtomicF32`; `TestTone` + `ToneParams` (used by `render tone`).
 - `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
   New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
   2 detuned osc → SVF with filter env → amp ADSR; voice steal = retrigger in place (phase/filter/level continuous).
   Factory presets live in code for now; file-based presets come later.
-- `app` (binary `daw`): `audio.rs` wraps cpal; lists devices with the host default always first
-  (ALSA in WSL omits it from the device list); stream errors split into fatal vs glitch counters.
-  `examples/list_devices.rs` diagnoses audio setups.
+- `app` (binary `daw`): `audio.rs` wraps cpal (`AudioOutput::start(device, make_host)`); lists devices with the host
+  default always first (ALSA in WSL omits it); stream errors split into fatal vs glitch counters. `midi.rs` (midir;
+  note on/off, CC64 sustain, CC120/123), `knob.rs` (knob widget from `ParamDef`), `keys.rs` (Ableton-style QWERTY
+  playing, Z/X octave), `ui.rs` (device/MIDI pickers, instrument + preset pickers, auto knobs). UI keeps its own copy
+  of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
+  sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
 - `render-cli` (binary `render`): `render tone …`, `render instrument <id> [--preset name|all] [--transpose n]`
   (built-in demo pattern, sample-accurate events, CPU per voice, "ends silent" check), `render list`,
   `render check file.wav`; writes 32-bit float

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
-use engine::{TestTone, ToneParams};
+use engine::Host;
 
 /// An output device the user can pick.
 #[derive(Clone)]
@@ -59,6 +59,7 @@ pub fn list_output_devices() -> Vec<OutputDevice> {
 pub struct AudioOutput {
     _stream: cpal::Stream,
     pub description: String,
+    pub sample_rate: f32,
     pub status: Arc<StreamStatus>,
 }
 
@@ -72,7 +73,12 @@ pub struct StreamStatus {
 }
 
 impl AudioOutput {
-    pub fn start(device: &cpal::Device, params: Arc<ToneParams>) -> Result<Self, String> {
+    /// Open `device` and start playing. `make_host` is called once the sample rate is
+    /// known, to build the audio-thread side (it runs here, not on the audio thread).
+    pub fn start(
+        device: &cpal::Device,
+        make_host: impl FnOnce(f32) -> Host,
+    ) -> Result<Self, String> {
         let config = device
             .default_output_config()
             .map_err(|e| format!("{device}: {e}"))?;
@@ -86,14 +92,16 @@ impl AudioOutput {
         );
         let format = config.sample_format();
         let config: cpal::StreamConfig = config.into();
+        let sample_rate = config.sample_rate as f32;
+        let host = make_host(sample_rate);
 
         // cpal devices can want different sample types; we always generate f32 and
         // convert. `build::<T>` is one generic function compiled once per type.
         let stream = match format {
-            cpal::SampleFormat::F32 => build::<f32>(device, &config, params, status.clone()),
-            cpal::SampleFormat::I16 => build::<i16>(device, &config, params, status.clone()),
-            cpal::SampleFormat::U16 => build::<u16>(device, &config, params, status.clone()),
-            cpal::SampleFormat::I32 => build::<i32>(device, &config, params, status.clone()),
+            cpal::SampleFormat::F32 => build::<f32>(device, &config, host, status.clone()),
+            cpal::SampleFormat::I16 => build::<i16>(device, &config, host, status.clone()),
+            cpal::SampleFormat::U16 => build::<u16>(device, &config, host, status.clone()),
+            cpal::SampleFormat::I32 => build::<i32>(device, &config, host, status.clone()),
             other => return Err(format!("Unsupported sample format {other:?}")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
@@ -101,6 +109,7 @@ impl AudioOutput {
         Ok(Self {
             _stream: stream,
             description,
+            sample_rate,
             status,
         })
     }
@@ -113,25 +122,24 @@ const SCRATCH_LEN: usize = 16_384;
 fn build<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    params: Arc<ToneParams>,
+    mut host: Host,
     status: Arc<StreamStatus>,
 ) -> Result<cpal::Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels as usize;
-    let mut tone = TestTone::new(params, config.sample_rate as f32);
 
     // Allocated once here, on the UI thread, *before* audio starts.
     let mut scratch = vec![0.0f32; SCRATCH_LEN - SCRATCH_LEN % channels];
 
-    // `move` hands ownership of `tone` and `scratch` to the closure, which cpal then
+    // `move` hands ownership of `host` and `scratch` to the closure, which cpal then
     // runs on its audio thread. Only that thread can touch them from now on.
     let data_fn = move |out: &mut [T], _: &cpal::OutputCallbackInfo| {
         assert_no_alloc::assert_no_alloc(|| {
             for chunk in out.chunks_mut(scratch.len()) {
                 let buf = &mut scratch[..chunk.len()];
-                tone.process(buf, channels);
+                host.process(buf, channels);
                 for (dst, &src) in chunk.iter_mut().zip(buf.iter()) {
                     *dst = T::from_sample(src);
                 }

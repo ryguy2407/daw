@@ -1,4 +1,7 @@
 mod audio;
+mod keys;
+mod knob;
+mod midi;
 mod ui;
 
 // In debug builds, swap in an allocator that can detect allocations. Any allocation
@@ -13,8 +16,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("DAW")
-            .with_inner_size([420.0, 300.0])
-            .with_min_inner_size([300.0, 220.0]),
+            .with_inner_size([720.0, 480.0])
+            .with_min_inner_size([360.0, 300.0]),
         ..Default::default()
     };
     eframe::run_native(

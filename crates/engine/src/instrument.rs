@@ -36,6 +36,55 @@ pub struct ParamDef {
     pub curve: Curve,
 }
 
+impl ParamDef {
+    /// Map a value to 0.0..=1.0 knob position, following the curve.
+    pub fn to_normalized(&self, value: f32) -> f32 {
+        let v = value.clamp(self.min, self.max);
+        let n = match self.curve {
+            Curve::Log if self.min > 0.0 => (v / self.min).ln() / (self.max / self.min).ln(),
+            _ => (v - self.min) / (self.max - self.min),
+        };
+        if n.is_finite() {
+            n.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Map a 0.0..=1.0 knob position back to a value. Choices snap to whole steps.
+    pub fn from_normalized(&self, n: f32) -> f32 {
+        let n = n.clamp(0.0, 1.0);
+        let v = match self.curve {
+            Curve::Log if self.min > 0.0 => self.min * (self.max / self.min).powf(n),
+            _ => self.min + n * (self.max - self.min),
+        };
+        if matches!(self.unit, Unit::Choice(_)) {
+            v.round()
+        } else {
+            v
+        }
+    }
+
+    /// Human-readable value, e.g. "1.20 kHz", "350 ms", "-6.0 dB", "Saw".
+    pub fn format(&self, value: f32) -> String {
+        match self.unit {
+            Unit::Choice(labels) => {
+                let i = (value.round().max(0.0) as usize).min(labels.len().saturating_sub(1));
+                labels.get(i).copied().unwrap_or("?").to_string()
+            }
+            Unit::Hz if value >= 1000.0 => format!("{:.2} kHz", value / 1000.0),
+            Unit::Hz => format!("{value:.0} Hz"),
+            Unit::Ms if value >= 1000.0 => format!("{:.2} s", value / 1000.0),
+            Unit::Ms => format!("{value:.0} ms"),
+            Unit::Db if value <= -60.0 => "-inf dB".to_string(),
+            Unit::Db => format!("{value:.1} dB"),
+            Unit::Percent => format!("{:.0} %", value * 100.0),
+            Unit::Cents => format!("{value:.1} ct"),
+            Unit::None => format!("{value:.2}"),
+        }
+    }
+}
+
 /// A named set of parameter values. Parameters not listed keep their defaults.
 #[derive(Debug, Clone, Copy)]
 pub struct Preset {
@@ -91,4 +140,44 @@ pub fn apply_preset(inst: &mut dyn Instrument, preset: &Preset) -> Vec<&'static 
         }
     }
     unknown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CUT: ParamDef = ParamDef {
+        key: "c",
+        name: "C",
+        min: 20.0,
+        max: 20_000.0,
+        default: 1000.0,
+        unit: Unit::Hz,
+        curve: Curve::Log,
+    };
+    const WAVE: ParamDef = ParamDef {
+        key: "w",
+        name: "W",
+        min: 0.0,
+        max: 2.0,
+        default: 0.0,
+        unit: Unit::Choice(&["A", "B", "C"]),
+        curve: Curve::Linear,
+    };
+
+    #[test]
+    fn log_mapping_round_trips_and_is_geometric() {
+        // 20 Hz..20 kHz is 3 decades, so the middle of the knob is 632 Hz (geometric mean).
+        assert!((CUT.from_normalized(0.5) - 632.46).abs() < 0.1);
+        for v in [20.0, 100.0, 1234.0, 20_000.0] {
+            assert!((CUT.from_normalized(CUT.to_normalized(v)) - v).abs() / v < 1e-4);
+        }
+    }
+
+    #[test]
+    fn choices_snap_and_format() {
+        assert_eq!(WAVE.from_normalized(0.4), 1.0);
+        assert_eq!(WAVE.format(2.0), "C");
+        assert_eq!(CUT.format(1500.0), "1.50 kHz");
+    }
 }

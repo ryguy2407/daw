@@ -7,3 +7,4 @@ publish.workspace = true
 
 [dependencies]
 dsp.workspace = true
+crossbeam-queue.workspace = true

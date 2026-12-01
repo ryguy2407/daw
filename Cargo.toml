@@ -17,6 +17,8 @@ cpal = "0.18"
 eframe = "0.37"
 assert_no_alloc = "1.1"
 hound = "3.5"
+crossbeam-queue = "0.3"
+midir = "0.11"
 clap = { version = "4.6", features = ["derive"] }
 
 # Debug builds of audio code are very slow; optimise dependencies a bit even in dev.
