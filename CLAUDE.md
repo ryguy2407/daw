@@ -1,0 +1,149 @@
+# CLAUDE.md — Project context
+
+## What this is
+
+A personal, Ableton Live–style DAW written in Rust from scratch. It is not a full Live replacement. It is a lean, hackable music tool I can use on my own and with my band to sketch song ideas, and grow over time.
+
+The heart of the project is **custom instruments and effects designed by describing them in plain English**, for example:
+- "A vocoder that turns my voice into an 8-bit video game sound"
+- "An FM synth that easily makes spaghetti western sounds (whistle, twangy baritone guitar, mission bell)"
+
+Claude Code writes each instrument as a self-contained module that plugs into the app with minimal glue.
+
+## About me (the developer)
+
+- Background: PHP/Laravel web developer and a trained musician (music degree).
+- **New to Rust and to audio DSP.** When introducing a Rust concept (ownership, lifetimes, traits, `Arc`, channels, etc.) or a DSP concept (filters, envelopes, FM, vocoding), give a short plain-English explanation. Don't over-explain things I've already seen in this project.
+- Prefer small, working steps I can run and hear over large untested changes.
+
+## Platforms
+
+- **Now:** Development happens in **WSL (Ubuntu) on Windows**. Claude Code, builds, tests and offline renders all run in WSL.
+  - Keep the repo in the WSL filesystem (e.g. `~/projects/daw`), NOT under `/mnt/c/...`, which is slow.
+  - Audio and MIDI inside WSL are unreliable: WSLg audio has high latency, and USB MIDI devices and the mic aren't passed through by default. **Don't depend on live audio/MIDI in WSL.** Use the render CLI to produce WAV files I can open from Windows (e.g. via `\\wsl$\` or `explorer.exe .`).
+  - **Live playing** (MIDI keyboard, mic input, low latency) uses a native Windows build from a second clone of the repo on the Windows side, kept in sync with `git pull`. When a feature needs live testing, tell me to pull and run it on Windows.
+  - Linux system packages needed for building (e.g. `build-essential`, `pkg-config`, `libasound2-dev`, plus whatever `eframe` needs on Wayland/X11): tell me the exact `apt install` command when a new one is required.
+- **Soon:** Linux running Omarchy (Arch Linux, Hyprland/Wayland, PipeWire audio), either dual-booted or on a separate laptop. There, live audio and MIDI should work natively.
+- **Later / nice to have:** macOS; possibly Raspberry Pi 5 (ARM64 Linux). Don't do anything that rules out ARM.
+
+### Cross-platform rules
+- Never hard-code paths or separators. Use `PathBuf` and the `directories` crate for config, presets and projects.
+- Use only cross-platform crates for audio, MIDI and UI. Isolate any platform-specific code behind `#[cfg(...)]` in one module.
+- The UI must work on Wayland and behave well when resized (Hyprland is a tiling window manager).
+- GitHub Actions CI builds on `windows-latest`, `ubuntu-latest` and `macos-latest` on every push. Keep it green.
+
+## Tech stack
+
+| Concern | Choice |
+|---|---|
+| Language | Rust (stable), Cargo workspace |
+| Audio I/O | `cpal` (WASAPI on Windows, ALSA/PipeWire on Linux, CoreAudio on macOS) |
+| MIDI | `midir` |
+| UI | `egui` / `eframe` (immediate mode, Wayland-capable) |
+| Audio file I/O | `hound` (WAV write/read); `symphonia` later for other formats |
+| Thread communication | lock-free ring buffers / queues (e.g. `rtrb` or `ringbuf`), `crossbeam` channels off the audio thread |
+| Real-time safety check | `assert_no_alloc` in debug builds |
+| Serialization | `serde` + `serde_json` (or `ron`) for presets and projects |
+| Optional DSP language | Faust (can generate Rust). Consider it for complex DSP, not required |
+
+No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are built into the app. Revisit CLAP hosting much later, if ever.
+
+## Suggested workspace layout
+
+```
+/crates
+  /engine        # audio graph, transport, clips, mixer, no UI code
+  /instruments   # one file/module per instrument + registry
+  /effects       # one file/module per effect + registry
+  /dsp           # shared building blocks: oscillators, envelopes, filters, LFOs
+  /app           # egui UI, device selection, wiring
+  /render-cli    # offline renderer for testing (see below)
+/presets         # saved instrument/effect presets (JSON/RON)
+```
+
+Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
+
+## Core architecture: making new instruments easy
+
+The single most important design goal: **adding a new instrument should mean writing one new file plus one line in a registry. No UI code, no engine changes.**
+
+### Instrument interface (starting point, refine as needed)
+
+```rust
+pub trait Instrument: Send {
+    fn name(&self) -> &str;
+    fn params(&self) -> &[ParamDef];            // id, name, min, max, default, unit/curve
+    fn set_sample_rate(&mut self, sr: f32);
+    fn note_on(&mut self, note: u8, velocity: f32);
+    fn note_off(&mut self, note: u8);
+    fn set_param(&mut self, id: usize, value: f32);
+    fn process(&mut self, audio_in: &[f32], out: &mut [f32]); // audio_in lets vocoders etc. use live input
+    fn reset(&mut self);
+}
+```
+
+Effects follow a similar `Effect` trait (params plus `process(in, out)`).
+
+### Rules that make this work
+- **Auto-generated UI:** the app builds knobs/sliders for any instrument from `params()`. Instruments never contain UI code.
+- **Registry:** instruments and effects register themselves in a single list (name → constructor).
+- **Presets:** parameter values save to and load from files, so good sounds can be kept and shared with the band.
+- **Polyphony and voice limits:** each instrument declares or enforces a max voice count. Be mindful of CPU, since this should eventually run on modest hardware.
+- **Parameter smoothing:** smooth parameter changes to avoid zipper noise and clicks.
+
+## Real-time audio rules (non-negotiable)
+
+Code that runs on the audio thread (the `cpal` callback and everything `process()` calls) must **never**:
+- allocate or free memory (no `Vec::push` that can grow, no `Box::new`, no `String` formatting)
+- lock a mutex or wait on anything
+- do file or network I/O
+- print or log (use a lock-free queue to send messages out instead)
+- touch UI state directly
+
+Pre-allocate everything up front. Communicate with the UI via lock-free queues and atomics. Enable `assert_no_alloc` in debug builds to catch violations. Avoid producing NaN/denormals, and flush denormals where relevant.
+
+## Testing: Claude can't hear, so render to files
+
+Build a **render CLI** early:
+
+```
+render --instrument fm_western --preset whistle --midi riff.mid --out test.wav
+render --instrument vocoder_8bit --input voice.wav --out robot.wav
+```
+
+For every new instrument or effect, Claude should:
+1. Render a short test WAV (a few notes or a scale; for vocoders, a test input file).
+2. Automatically check: not silent, no NaN/inf, no hard clipping (peak below 0 dBFS), no DC offset, no clicks at note on/off.
+3. Report the CPU cost (e.g. time to render N seconds vs real time, per voice).
+4. Tell me which file to listen to and what to listen for.
+
+I listen and give feedback ("more twang, less buzz"), then Claude iterates. Unit-test DSP building blocks (oscillator frequency, envelope timing, filter response) where practical.
+
+## Milestones
+
+1. **Hello audio:** Rust app opens a window, lists and selects audio output devices, plays a test tone. Include a headless way to render the tone to a WAV, so it can be verified in WSL. Confirm the native Windows build works too. CI builds on all three OSes.
+2. **First instrument:** `Instrument` trait, registry, one simple subtractive synth (osc → filter → amp envelope), playable from a MIDI keyboard, with auto-generated knobs.
+3. **Render CLI:** offline WAV rendering plus automatic checks (see Testing).
+4. **First custom instruments:** an FM synth with spaghetti western presets, and an 8-bit vocoder (band-split vocoder with a pulse/square carrier, optional pitch quantise and bitcrush) using live mic input.
+5. **Session View (the Live-style core):** clip grid, record MIDI/audio loops into clip slots, launch clips and scenes, quantised launch synced to tempo, metronome. Support grid controllers (Launchpad / APC Mini style) for launching.
+6. **Mixer and effects:** per-track volume/pan/mute/solo, sends/returns, metering, an `Effect` trait with a few basics (delay, reverb, filter, distortion/bitcrush).
+7. **Projects:** save/load sets, export to WAV.
+8. **Later:** Arrangement View, audio warping/time-stretch, CLAP hosting, Raspberry Pi build.
+
+Session View comes before Arrangement View: the main use is sketching ideas with the band.
+
+## How I'll ask for new instruments
+
+I'll describe a sound in musical, non-technical terms. When I do:
+1. Briefly propose the synthesis approach (e.g. "2-operator FM with a pitch-bend envelope for the whistle") and the parameter list, then build it unless I've asked to discuss first.
+2. Reuse `/crates/dsp` building blocks, and add new reusable blocks there rather than inside the instrument.
+3. Include 3–6 musically useful presets that match my description.
+4. Run the render tests and report as described above.
+
+## Working conventions
+
+- Small commits with clear messages. Keep `main` building on all platforms.
+- Run `cargo fmt`, `cargo clippy` and `cargo test` before declaring work done.
+- Explain any new crate before adding it (what it does, why it's needed).
+- If a request conflicts with the real-time rules or the cross-platform rules, say so and suggest an alternative.
+- Keep this file up to date as the architecture evolves.
