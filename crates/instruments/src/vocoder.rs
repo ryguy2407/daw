@@ -12,11 +12,16 @@
 //!
 //! The carrier is NES-style pulse waves (plus noise, so "s" and "t" come through);
 //! the result can be bitcrushed for the full 8-bit effect.
+//!
+//! **Follow Voice** mode: instead of playing notes on a keyboard, the carrier's pitch
+//! follows the pitch you sing (found by a [`PitchDetector`]), optionally snapped to a
+//! scale (a [`Quantizer`]: the hard "auto-tune robot" sound), with optional harmony
+//! notes. The keyboard is ignored in this mode.
 
 use dsp::adsr::Stage;
 use dsp::{
-    Adsr, Bitcrusher, BlepOsc, DcBlocker, EnvFollower, Noise, Smoother, Svf, SvfCoeffs, Waveform,
-    midi_to_hz,
+    Adsr, Bitcrusher, BlepOsc, DcBlocker, EnvFollower, Glide, Noise, PitchDetector, Quantizer,
+    Scale, Smoother, Svf, SvfCoeffs, Waveform, hz_to_midi, midi_to_hz,
 };
 use engine::{Curve, Instrument, ParamDef, Preset, Unit};
 
@@ -44,6 +49,25 @@ const CARRIER_GAIN: f32 = 0.5;
 /// Level correction after the filter bank, so output sits near the input level.
 /// Found by rendering the test voice (see `render test-voice`).
 const MAKEUP: f32 = 6.0;
+/// Follow mode keeps the carrier going this long after the last pitched sound, so it
+/// doesn't drop out on short consonants between vowels.
+const FOLLOW_HANG_SECS: f32 = 0.2;
+/// Follow mode's pitch before anything has been sung (C3).
+const FOLLOW_START_NOTE: f32 = 48.0;
+/// Shortest pitch slide in follow mode: about one pitch estimate apart, so free (not
+/// snapped) pitch moves smoothly rather than in little steps.
+const MIN_RETUNE_MS: f32 = 6.0;
+const SCALES: [Option<Scale>; 6] = [
+    None,
+    Some(Scale::CHROMATIC),
+    Some(Scale::MAJOR),
+    Some(Scale::MINOR),
+    Some(Scale::MAJOR_PENTATONIC),
+    Some(Scale::MINOR_PENTATONIC),
+];
+/// Extra notes (semitones from the sung note) for each Harmony choice.
+const HARMONIES: [&[f32]; 5] = [&[], &[12.0], &[-12.0], &[7.0], &[-12.0, 7.0]];
+const MAX_HARMONY: usize = 2;
 
 const BANDS: usize = 0;
 const WAVE: usize = 1;
@@ -59,6 +83,11 @@ const CRUSH_RATE: usize = 10;
 const ATTACK: usize = 11;
 const RELEASE: usize = 12;
 const VOLUME: usize = 13;
+const FOLLOW: usize = 14;
+const SCALE: usize = 15;
+const KEY: usize = 16;
+const RETUNE: usize = 17;
+const HARMONY: usize = 18;
 
 static PARAMS: &[ParamDef] = &[
     p(
@@ -174,6 +203,56 @@ static PARAMS: &[ParamDef] = &[
         Unit::Db,
         Curve::Linear,
     ),
+    // On: the carrier follows your sung pitch instead of the keyboard.
+    p(
+        "follow",
+        "Follow Voice",
+        0.0,
+        1.0,
+        0.0,
+        Unit::Choice(&["Off", "On"]),
+        Curve::Linear,
+    ),
+    // Follow mode: which notes the pitch snaps to. Free = no snapping.
+    p(
+        "scale",
+        "Scale",
+        0.0,
+        5.0,
+        1.0,
+        Unit::Choice(&[
+            "Free",
+            "Chromatic",
+            "Major",
+            "Minor",
+            "Major Pent.",
+            "Minor Pent.",
+        ]),
+        Curve::Linear,
+    ),
+    p(
+        "key",
+        "Key",
+        0.0,
+        11.0,
+        0.0,
+        Unit::Choice(&[
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ]),
+        Curve::Linear,
+    ),
+    // Follow mode: how long the pitch takes to slide to a new note. 0 = hard robot snap.
+    p("retune", "Retune", 0.0, 500.0, 0.0, Unit::Ms, Curve::Linear),
+    // Follow mode: extra notes on top of the sung one.
+    p(
+        "harmony",
+        "Harmony",
+        0.0,
+        4.0,
+        0.0,
+        Unit::Choice(&["None", "+Oct", "-Oct", "+5th", "Power"]),
+        Curve::Linear,
+    ),
 ];
 
 static PRESETS: &[Preset] = &[
@@ -237,6 +316,50 @@ static PRESETS: &[Preset] = &[
             ("bits", 8.0),
         ],
     },
+    Preset {
+        // Sing anything: the robot sings it back, snapped to the nearest semitone.
+        name: "Auto Robot",
+        values: &[
+            ("follow", 1.0),
+            ("scale", 1.0),
+            ("bands", 1.0),
+            ("wave", 1.0),
+            ("noise", 0.2),
+            ("bits", 6.0),
+            ("crush_rate", 11_025.0),
+        ],
+    },
+    Preset {
+        // Snapped to A minor pentatonic with a power chord under it: you can't sing a
+        // wrong note.
+        name: "Power Chip",
+        values: &[
+            ("follow", 1.0),
+            ("scale", 5.0),
+            ("key", 9.0),
+            ("harmony", 4.0),
+            ("bands", 1.0),
+            ("wave", 0.0),
+            ("noise", 0.15),
+            ("bits", 8.0),
+            ("crush_rate", 22_050.0),
+        ],
+    },
+    Preset {
+        // Follows pitch freely (no snapping) with a smooth slide and an octave below:
+        // a talkbox-ish robot that keeps your phrasing.
+        name: "Smooth Talker",
+        values: &[
+            ("follow", 1.0),
+            ("scale", 0.0),
+            ("retune", 40.0),
+            ("harmony", 2.0),
+            ("bands", 1.0),
+            ("wave", 3.0),
+            ("noise", 0.1),
+            ("env_release", 50.0),
+        ],
+    },
 ];
 
 struct CarrierVoice {
@@ -257,6 +380,40 @@ struct Band {
     carrier_coeffs: SvfCoeffs,
 }
 
+/// Follow-voice mode's carrier: one oscillator for the sung note plus harmony notes.
+struct Follower {
+    detector: PitchDetector,
+    quantizer: Quantizer,
+    /// Pitch as a (fractional) MIDI note, sliding between estimates.
+    pitch: Glide,
+    oscs: [BlepOsc; 1 + MAX_HARMONY],
+    /// Fades the carrier in when singing starts and out after it stops.
+    gate: Smoother,
+    /// Samples since the last pitched sound (`usize::MAX` = nothing sung yet).
+    unpitched: usize,
+}
+
+impl Follower {
+    fn new(sr: f32) -> Self {
+        Self {
+            detector: PitchDetector::new(sr),
+            quantizer: Quantizer::new(),
+            pitch: Glide::new(FOLLOW_START_NOTE),
+            oscs: std::array::from_fn(|_| BlepOsc::new(sr)),
+            gate: Smoother::new(0.0, 10.0, sr),
+            unpitched: usize::MAX,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.detector.reset();
+        self.quantizer.reset();
+        self.pitch.snap(FOLLOW_START_NOTE);
+        self.gate.snap(0.0);
+        self.unpitched = usize::MAX;
+    }
+}
+
 pub struct Vocoder {
     sample_rate: f32,
     values: [f32; PARAMS.len()],
@@ -271,6 +428,7 @@ pub struct Vocoder {
     input_gain: Smoother,
     voice_mix: Smoother,
     gain: Smoother,
+    follower: Follower,
 }
 
 impl Vocoder {
@@ -295,6 +453,7 @@ impl Vocoder {
             input_gain: Smoother::new(1.0, 20.0, sample_rate),
             voice_mix: Smoother::new(0.0, 20.0, sample_rate),
             gain: Smoother::new(0.0, 20.0, sample_rate),
+            follower: Follower::new(sample_rate),
         };
         for (i, p) in PARAMS.iter().enumerate() {
             s.set_param(i, p.default);
@@ -343,6 +502,45 @@ impl Vocoder {
         for voice in &mut self.voices {
             voice.amp.set(v[ATTACK], 10.0, 1.0, v[RELEASE]);
         }
+        let retune = v[RETUNE].max(MIN_RETUNE_MS);
+        self.follower.pitch.set_time(retune, sr);
+    }
+
+    fn following(&self) -> bool {
+        self.values[FOLLOW] >= 0.5
+    }
+
+    /// One sample of the follow-voice carrier (and whether it is sounding at all).
+    fn tick_follower(&mut self, input: f32, wave: Waveform, octave: f32) -> (f32, f32) {
+        let f = &mut self.follower;
+        if f.detector.tick(input)
+            && let Some(hz) = f.detector.pitch()
+        {
+            let scale = SCALES[(self.values[SCALE].round() as usize).min(SCALES.len() - 1)];
+            let key = self.values[KEY].round() as i32;
+            let note = f.quantizer.quantize(hz_to_midi(hz), scale, key);
+            if f.unpitched == usize::MAX {
+                f.pitch.snap(note); // first note: start there, don't slide in
+            } else {
+                f.pitch.set_target(note);
+            }
+            f.unpitched = 0;
+        }
+        f.unpitched = f.unpitched.saturating_add(1);
+        let hang = (FOLLOW_HANG_SECS * self.sample_rate) as usize;
+        f.gate
+            .set_target(if f.unpitched < hang { 1.0 } else { 0.0 });
+        let gate = f.gate.tick();
+        let note = f.pitch.tick() + octave;
+        if gate < 1e-4 {
+            return (0.0, 0.0);
+        }
+        let harmony = HARMONIES[(self.values[HARMONY].round() as usize).min(HARMONIES.len() - 1)];
+        let mut out = f.oscs[0].tick(midi_to_hz(note), wave);
+        for (osc, interval) in f.oscs[1..].iter_mut().zip(harmony) {
+            out += 0.7 * osc.tick(midi_to_hz(note + interval), wave);
+        }
+        (out * gate * CARRIER_GAIN, gate)
     }
 
     fn waveform(&self) -> Waveform {
@@ -371,6 +569,7 @@ impl Instrument for Vocoder {
             v.amp.set_sample_rate(sr);
         }
         self.dc.set_sample_rate(sr);
+        self.follower = Follower::new(sr);
         for s in [&mut self.input_gain, &mut self.voice_mix, &mut self.gain] {
             s.set_sample_rate(sr);
         }
@@ -379,6 +578,9 @@ impl Instrument for Vocoder {
     }
 
     fn note_on(&mut self, note: u8, velocity: f32) {
+        if self.following() {
+            return; // the voice sets the pitch; keys are ignored
+        }
         let i = pick_voice(note, MAX_VOICES, |i| {
             let v = &self.voices[i];
             VoiceState {
@@ -420,6 +622,12 @@ impl Instrument for Vocoder {
             INPUT_GAIN => self.input_gain.set_target(db_to_gain(value)),
             VOICE_MIX => self.voice_mix.set_target(value),
             VOLUME => self.gain.set_target(db_to_gain(value)),
+            RETUNE => self.update_envelopes(),
+            FOLLOW => {
+                // Switching mode: let held keys fade out, start listening afresh.
+                self.voices.iter_mut().for_each(|v| v.amp.note_off());
+                self.follower.reset();
+            }
             _ => {}
         }
     }
@@ -450,6 +658,18 @@ impl Instrument for Vocoder {
                 let env = v.amp.tick();
                 loudest = loudest.max(env);
                 carrier += v.osc.tick(freq, wave) * env * vel * CARRIER_GAIN;
+            }
+            if self.following() {
+                let (tone, gate) = self.tick_follower(input, wave, octave);
+                carrier += tone;
+                // Keep the noise going while singing, so consonants (no pitch) come
+                // through; the voice bands decide when it's actually heard.
+                let hang_noise = if self.follower.unpitched == usize::MAX {
+                    0.0
+                } else {
+                    1.0
+                };
+                loudest = loudest.max(gate).max(hang_noise);
             }
             carrier += noise_amt * self.noise.tick() * loudest;
 
@@ -485,6 +705,7 @@ impl Instrument for Vocoder {
         self.followers.iter_mut().for_each(EnvFollower::reset);
         self.crusher.reset();
         self.dc.reset();
+        self.follower.reset();
     }
 
     fn max_voices(&self) -> usize {
@@ -492,7 +713,9 @@ impl Instrument for Vocoder {
     }
 
     fn active_voices(&self) -> usize {
-        self.voices.iter().filter(|v| v.amp.is_active()).count()
+        let keys = self.voices.iter().filter(|v| v.amp.is_active()).count();
+        let follow = self.follower.gate.current() > 1e-4;
+        keys + usize::from(follow)
     }
 }
 
@@ -576,5 +799,74 @@ mod tests {
             assert!(out.iter().all(|s| s.is_finite() && s.abs() < 1.0));
         }
         assert_eq!(v.band_count, 16);
+    }
+
+    fn follow_vocoder(scale: f32, key: f32) -> Vocoder {
+        let mut v = Vocoder::new(48_000.0);
+        v.set_param(FOLLOW, 1.0);
+        v.set_param(SCALE, scale);
+        v.set_param(KEY, key);
+        v
+    }
+
+    fn saw(hz: f32, len: usize) -> Vec<f32> {
+        let mut osc = BlepOsc::new(48_000.0);
+        (0..len)
+            .map(|_| 0.3 * osc.tick(hz, Waveform::Saw))
+            .collect()
+    }
+
+    #[test]
+    fn follow_mode_snaps_to_the_scale() {
+        // 150 Hz is MIDI 50.37: a slightly sharp D3.
+        let input = saw(150.0, 14_400);
+        let mut out = vec![0.0; input.len()];
+        let cases = [
+            (0.0, 0.0, 50.37), // free: exactly what was sung
+            (1.0, 0.0, 50.0),  // chromatic: D
+            (5.0, 4.0, 50.0),  // E minor pentatonic (E G A B D): D is in it
+            (2.0, 1.0, 51.0),  // C# major (C# D# F F# G# A# C): D -> D#
+        ];
+        for (scale, key, want) in cases {
+            let mut v = follow_vocoder(scale, key);
+            v.process(&input, &mut out);
+            let got = v.follower.pitch.current();
+            assert!((got - want).abs() < 0.05, "scale {scale} key {key}: {got}");
+            assert!(rms(&out[7_200..]) > 0.02, "should be sounding");
+            assert!(out.iter().all(|s| s.is_finite() && s.abs() < 1.0));
+        }
+    }
+
+    #[test]
+    fn follow_mode_output_has_the_snapped_pitch() {
+        let input = saw(150.0, 24_000);
+        let mut out = vec![0.0; input.len()];
+        let mut v = follow_vocoder(1.0, 0.0);
+        v.process(&input, &mut out);
+        let mut d = dsp::PitchDetector::new(48_000.0);
+        out.iter().for_each(|&s| {
+            d.tick(s);
+        });
+        let hz = d.pitch().expect("output should be pitched");
+        let note = hz_to_midi(hz);
+        assert!((note - 50.0).abs() < 0.1, "output note {note}");
+    }
+
+    #[test]
+    fn follow_mode_ignores_keys_and_is_silent_without_voice() {
+        let mut v = follow_vocoder(1.0, 0.0);
+        v.note_on(60, 1.0);
+        assert_eq!(v.active_voices(), 0);
+        let mut out = vec![0.0; 9_600];
+        v.process(&vec![0.0; 9_600], &mut out);
+        assert!(rms(&out) < 1e-5);
+        // Singing then stopping: the carrier closes after the hang time.
+        v.process(&saw(200.0, 9_600), &mut out);
+        assert_eq!(v.active_voices(), 1);
+        for _ in 0..3 {
+            v.process(&vec![0.0; 9_600], &mut out);
+        }
+        assert_eq!(v.active_voices(), 0);
+        assert!(rms(&out) < 1e-5);
     }
 }

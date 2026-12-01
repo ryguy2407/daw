@@ -40,6 +40,10 @@ impl Glide {
         self.target = value;
     }
 
+    pub fn current(&self) -> f32 {
+        self.current
+    }
+
     #[inline]
     pub fn tick(&mut self) -> f32 {
         let diff = self.target - self.current;

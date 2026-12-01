@@ -11,6 +11,8 @@ pub mod follower;
 pub mod glide;
 pub mod noise;
 pub mod osc;
+pub mod pitch;
+pub mod scale;
 pub mod smooth;
 pub mod svf;
 
@@ -23,6 +25,8 @@ pub use follower::EnvFollower;
 pub use glide::Glide;
 pub use noise::Noise;
 pub use osc::SineOsc;
+pub use pitch::PitchDetector;
+pub use scale::{Quantizer, Scale};
 pub use smooth::Smoother;
 pub use svf::{Svf, SvfCoeffs};
 
@@ -32,6 +36,12 @@ pub fn midi_to_hz(note: f32) -> f32 {
     440.0 * 2f32.powf((note - 69.0) / 12.0)
 }
 
+/// Frequency in Hz to (fractional) MIDI note number: the inverse of [`midi_to_hz`].
+#[inline]
+pub fn hz_to_midi(hz: f32) -> f32 {
+    69.0 + 12.0 * (hz / 440.0).log2()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -39,5 +49,6 @@ mod tests {
         assert!((super::midi_to_hz(69.0) - 440.0).abs() < 1e-3);
         assert!((super::midi_to_hz(60.0) - 261.626).abs() < 1e-2);
         assert!((super::midi_to_hz(57.0) - 220.0).abs() < 1e-3);
+        assert!((super::hz_to_midi(super::midi_to_hz(52.3)) - 52.3).abs() < 1e-4);
     }
 }

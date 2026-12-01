@@ -96,5 +96,8 @@ followed; the sustain pedal (CC64) works. Export a riff from any DAW or notation
 `--input file.wav` feeds a recording into the instrument's audio input, standing in for the mic
 (for the vocoder). Any WAV works: stereo is mixed to mono, other sample rates are converted.
 
+The vocoder's **Follow Voice** presets (Auto Robot, Power Chip, Smooth Talker) take their pitch
+from the voice itself, so they ignore notes: `--input speech.wav` alone is enough.
+
 Rendered WAVs go in `renders/` (git-ignored). From Windows, open them via
 `\\wsl$\Ubuntu\home\<user>\projects\daw\renders`, or run `explorer.exe renders` in WSL.

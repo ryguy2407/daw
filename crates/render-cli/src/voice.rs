@@ -168,4 +168,42 @@ mod tests {
         assert!(v[..100].iter().all(|&s| s == 0.0));
         assert!(v[v.len() - 100..].iter().all(|&s| s == 0.0));
     }
+
+    /// End to end: the vocoder in follow mode, fed this voice, should sing back the
+    /// notes the voice sang (checked by pitch-detecting the *output*).
+    #[test]
+    fn vocoder_follow_mode_sings_the_sung_notes() {
+        let sr = 48_000;
+        let (voice, _) = generate(sr);
+        let info = instruments::find("vocoder").unwrap();
+        let preset = info
+            .presets
+            .iter()
+            .find(|p| p.name == "Auto Robot")
+            .unwrap();
+        let mut inst = (info.create)(sr as f32);
+        engine::apply_preset(inst.as_mut(), preset);
+        let mut out = vec![0.0; voice.len()];
+        for (i, o) in voice.chunks(256).zip(out.chunks_mut(256)) {
+            inst.process(i, o);
+        }
+
+        // Pitch of the output, sampled half-way through each sung syllable.
+        let mut detector = dsp::PitchDetector::new(sr as f32);
+        let mut trace = vec![None; out.len()];
+        for (t, &s) in trace.iter_mut().zip(&out) {
+            detector.tick(s);
+            *t = detector.pitch().map(dsp::hz_to_midi);
+        }
+        for syl in script().iter().filter(|s| s.pitch.0 == s.pitch.1) {
+            let at = ((syl.start + syl.length / 2.0) * sr as f32) as usize;
+            let got = trace[at].expect("output should be pitched mid-syllable");
+            assert!(
+                (got - syl.pitch.0).abs() < 0.15,
+                "at {:.2}s: sang {}, robot sang {got:.2}",
+                syl.start,
+                syl.pitch.0
+            );
+        }
+    }
 }

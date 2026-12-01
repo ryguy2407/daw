@@ -63,14 +63,16 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 4 in progress: FM synth done; vocoder step 1 of 3 done)
+### Current state (milestone 4 in progress: FM synth done; vocoder steps 1–2 of 3 done)
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
   at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
   `Svf` (Cytomic TPT `lowpass` + unity-peak `bandpass`; `tick(x, &SvfCoeffs)` for fixed filters; state flushed
   to 0 below 1e-15 — denormals made the always-running vocoder bank 15x slower), `EnvFollower`, `Bitcrusher`
   (bits + sample-and-hold rate), `BlepOsc` also does `Waveform::Pulse(width)` (DC-centred), `Smoother` (exp, `set_time`), `Glide` (linear,
   arrives exactly on time: portamento), `FmOperator` (phase-mod sine + averaged feedback), `Noise` (xorshift
-  white), `DcBlocker` (10 Hz one-pole HP; FM at integer ratios makes DC), `midi_to_hz`.
+  white), `DcBlocker` (10 Hz one-pole HP; FM at integer ratios makes DC), `PitchDetector` (YIN on a
+  low-passed, decimated ~12 kHz copy; fixed buffers; estimate every ~5 ms; `None` for silence/noise),
+  `Scale` (12-bit note mask) + `Quantizer` (snap to scale with hysteresis), `midi_to_hz`/`hz_to_midi`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`),
   `Preset` (key→value pairs, unspecified = default), `apply_preset`; `ParamDef::{to_normalized,from_normalized,format}`;
   `host::Host` (audio-thread side: owns `Box<dyn Instrument>`, drains `Command`s from `HostShared.commands`
@@ -86,8 +88,10 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   Mission Bell, Desert Harmonica. `vocoder` ("8-bit Vocoder", `uses_input`): voice → 8/16/24 log-spaced
   bands (2 cascaded band-passes each, 120 Hz–7 kHz) → `EnvFollower`s scale the same bands of a poly pulse/saw
   carrier (+ noise for sibilants, following the loudest note's envelope) → DC blocker → `Bitcrusher`; formant
-  shift moves carrier bands. Plan: step 2 pitch-follow mode (carrier follows sung pitch, quantised), step 3
-  live mic input in the app. `InstrumentInfo.uses_input` makes the CLI demand `--input` and the app show a
+  shift moves carrier bands. Follow Voice mode: `PitchDetector` → `Quantizer` (Free/Chromatic/Major/
+  Minor/pentatonics + key) → `Glide` (Retune ms) → pulse osc + harmony notes; keys ignored, carrier gated
+  with a 200 ms hang. Presets Auto Robot, Power Chip, Smooth Talker. Plan: step 3 live mic input in the app
+  (plus looping a WAV file as input). `InstrumentInfo.uses_input` makes the CLI demand `--input` and the app show a
   hint. `common.rs`: `p()` ParamDef shorthand, `db_to_gain`, `pick_voice`
   (same note → free → quietest releasing → oldest), shared by all instruments.
   Factory presets live in code; user presets are JSON files (see app `presets.rs`).

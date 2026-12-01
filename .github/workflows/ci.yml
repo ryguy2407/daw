@@ -61,6 +61,8 @@ jobs:
         run: cargo run -p render-cli -- test-voice --out renders/voice.wav
       - name: Render the vocoder and check it
         run: cargo run -p render-cli -- instrument vocoder --preset "8-Bit Robot" --input renders/voice.wav --midi renders/voice.mid --out renders/vocoder-${{ runner.os }}.wav
+      - name: Render the vocoder in follow-voice mode and check it
+        run: cargo run -p render-cli -- instrument vocoder --preset "Auto Robot" --input renders/voice.wav --out renders/vocoder-follow-${{ runner.os }}.wav
 
       - uses: actions/upload-artifact@v7
         with:
