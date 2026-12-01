@@ -22,8 +22,8 @@ pub struct Transport {
     /// ...and samples played since then.
     samples: u64,
     /// The next beat number to announce. Beats are announced strictly in order, so
-    /// none is ever skipped or repeated.
-    next_beat: u64,
+    /// none is ever skipped or repeated. Negative during a count-in.
+    next_beat: i64,
     sample_rate: f64,
 }
 
@@ -81,10 +81,16 @@ impl Transport {
 
     /// Start from the top (bar 1, beat 1).
     pub fn play(&mut self) {
+        self.play_from(0.0);
+    }
+
+    /// Start from `beat`. A negative start gives a count-in: e.g. -4 plays one bar of
+    /// 4/4 before bar 1.
+    pub fn play_from(&mut self, beat: f64) {
         self.playing = true;
-        self.anchor_beat = 0.0;
+        self.anchor_beat = beat;
         self.samples = 0;
-        self.next_beat = 0;
+        self.next_beat = beat.ceil() as i64;
     }
 
     pub fn stop(&mut self) {
@@ -99,7 +105,7 @@ impl Transport {
     /// stretch, calls `on_beat(offset, beat_number)`, where `offset` is the sample
     /// within the block where the beat lands. That's what makes things *sample
     /// accurate*: the click lands on the exact sample, not at the next block start.
-    pub fn advance(&mut self, frames: usize, mut on_beat: impl FnMut(usize, u64)) {
+    pub fn advance(&mut self, frames: usize, mut on_beat: impl FnMut(usize, i64)) {
         if !self.playing || frames == 0 {
             return;
         }
@@ -166,7 +172,7 @@ mod tests {
     use super::*;
 
     /// Beat sample positions over `seconds`, rendering in blocks of `block`.
-    fn beats(bpm: f64, sr: f32, block: usize, seconds: usize) -> Vec<(usize, u64)> {
+    fn beats(bpm: f64, sr: f32, block: usize, seconds: usize) -> Vec<(usize, i64)> {
         let mut t = Transport::new(sr);
         t.set_bpm(bpm);
         t.play();
@@ -188,7 +194,7 @@ mod tests {
             let found = beats(120.0, 48_000.0, block, 10);
             assert_eq!(found.len(), 20, "block {block}");
             for (i, &(pos, n)) in found.iter().enumerate() {
-                assert_eq!(n, i as u64);
+                assert_eq!(n, i as i64);
                 assert_eq!(pos, i * 24_000, "block {block} beat {i}");
             }
         }
@@ -202,7 +208,7 @@ mod tests {
         let found = beats(bpm, sr as f32, 512, 600);
         assert!(found.len() >= 973, "{}", found.len());
         for (i, &(pos, n)) in found.iter().enumerate() {
-            assert_eq!(n, i as u64);
+            assert_eq!(n, i as i64);
             let ideal = n as f64 * 60.0 / bpm * sr;
             assert!(
                 (pos as f64 - ideal).abs() <= 0.5,
@@ -236,6 +242,17 @@ mod tests {
         // Beat 2 was half a beat away = half a second at the new tempo.
         assert_eq!(found, [(0, 0), (24_000, 1), (24_000, 2)]);
         assert!((t.beat() - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn count_in_counts_up_from_negative_beats() {
+        let mut t = Transport::new(48_000.0);
+        t.play_from(-4.0);
+        let mut found = Vec::new();
+        t.advance(6 * 24_000, |off, n| found.push((off, n)));
+        let want: Vec<(usize, i64)> = (0..6).map(|i| (i * 24_000, i as i64 - 4)).collect();
+        assert_eq!(found, want);
+        assert!((t.beat() - 2.0).abs() < 1e-9);
     }
 
     #[test]

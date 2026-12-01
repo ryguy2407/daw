@@ -198,6 +198,11 @@ impl ClipPlayer {
         self.pending = None;
     }
 
+    /// Song position where the playing clip's first loop started.
+    pub fn playing_start(&self) -> Option<f64> {
+        self.playing.map(|p| p.start)
+    }
+
     pub fn is_playing_slot(&self, slot: usize) -> bool {
         self.playing.is_some_and(|p| p.slot == slot)
     }

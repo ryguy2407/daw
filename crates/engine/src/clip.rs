@@ -7,6 +7,11 @@ use midly::{MidiMessage, Smf, Timing, TrackEventKind};
 
 /// Shortest note kept, in beats (shorter ones are lengthened to this).
 const MIN_NOTE: f64 = 1.0 / 64.0;
+/// Room for this many notes is reserved before recording, so the audio thread can add
+/// notes without allocating.
+pub const RECORD_CAPACITY: usize = 4096;
+/// Loop length while recording with no length chosen yet: effectively endless.
+pub const OPEN_LENGTH: f64 = 1e6;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClipNote {
@@ -30,7 +35,8 @@ pub struct MidiClip {
     pub name: String,
     /// Loop length in beats.
     pub length: f64,
-    /// Sorted by start time; every note fits inside `0..length`.
+    /// Sorted by start time; every note fits inside `0..length`. (While recording,
+    /// new notes are appended unsorted; playback doesn't depend on the order.)
     notes: Vec<ClipNote>,
 }
 
@@ -38,25 +44,108 @@ impl MidiClip {
     /// Builds a clip, tidying the notes: sorted, notes starting outside the clip
     /// dropped, and notes cut off at the loop end (a note can't hang over the loop
     /// point, or it would overlap its own next repeat).
-    pub fn new(name: impl Into<String>, length: f64, mut notes: Vec<ClipNote>) -> Self {
-        let length = if length.is_finite() {
-            length.max(MIN_NOTE)
+    pub fn new(name: impl Into<String>, length: f64, notes: Vec<ClipNote>) -> Self {
+        let mut clip = Self {
+            name: name.into(),
+            length,
+            notes,
+        };
+        clip.tidy();
+        clip
+    }
+
+    /// Apply the rules described in [`new`](Self::new), in place. Doesn't allocate
+    /// (`retain` and `sort_unstable_by` work within the existing memory), so the audio
+    /// thread can call it when a recording ends.
+    pub fn tidy(&mut self) {
+        let length = if self.length.is_finite() {
+            self.length.max(MIN_NOTE)
         } else {
             4.0
         };
-        notes.retain(|n| n.start.is_finite() && n.length.is_finite());
-        notes.retain(|n| n.start >= 0.0 && n.start < length - MIN_NOTE / 2.0);
-        for n in &mut notes {
+        self.length = length;
+        self.notes
+            .retain(|n| n.start.is_finite() && n.length.is_finite());
+        self.notes
+            .retain(|n| n.start >= 0.0 && n.start < length - MIN_NOTE / 2.0);
+        for n in &mut self.notes {
             n.length = n.length.max(MIN_NOTE).min(length - n.start);
             n.note = n.note.min(127);
             n.velocity = n.velocity.clamp(0.0, 1.0);
         }
-        notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.note.cmp(&b.note)));
+        self.notes.sort_unstable_by(|a, b| {
+            a.start
+                .total_cmp(&b.start)
+                .then(a.note.cmp(&b.note))
+                .then(a.length.total_cmp(&b.length))
+        });
+    }
+
+    /// An empty clip ready to record into (made off the audio thread).
+    pub fn for_recording(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            length,
+            length: OPEN_LENGTH,
+            notes: Vec::with_capacity(RECORD_CAPACITY),
+        }
+    }
+
+    /// A copy of this clip with room to overdub (record more notes into it).
+    pub fn for_overdub(&self) -> Self {
+        let mut notes = Vec::with_capacity(self.notes.len() + RECORD_CAPACITY);
+        notes.extend_from_slice(&self.notes);
+        Self {
+            name: self.name.clone(),
+            length: self.length,
             notes,
         }
+    }
+
+    /// Add a recorded note without allocating: if the reserved room is used up, the
+    /// note is dropped (returns false).
+    pub fn push_recorded(&mut self, note: ClipNote) -> bool {
+        if self.notes.len() < self.notes.capacity() {
+            self.notes.push(note);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Add a note (may allocate: for the UI's copy of a clip, not the audio thread).
+    pub fn add_note(&mut self, note: ClipNote) {
+        self.notes.push(note);
+    }
+
+    /// Still being recorded with no length decided yet?
+    pub fn is_open(&self) -> bool {
+        self.length >= OPEN_LENGTH
+    }
+
+    /// The length to show: for an open recording, its notes so far rounded up to bars.
+    pub fn shown_length(&self, beats_per_bar: u32) -> f64 {
+        if !self.is_open() {
+            return self.length;
+        }
+        let bar = beats_per_bar.max(1) as f64;
+        let end = self.notes.iter().map(ClipNote::end).fold(0.0, f64::max);
+        (end / bar).ceil().max(1.0) * bar
+    }
+
+    /// Notes moved to the nearest `grid` beats (e.g. 0.25 = sixteenth notes), keeping
+    /// their lengths. Fixes sloppy timing after recording.
+    pub fn quantized(&self, grid: f64) -> Self {
+        let mut notes = self.notes.clone();
+        if grid > 0.0 {
+            for n in &mut notes {
+                n.start = (n.start / grid).round() * grid;
+                // A note snapped onto the loop end wraps round to the start.
+                if n.start >= self.length - MIN_NOTE / 2.0 {
+                    n.start = 0.0;
+                }
+            }
+        }
+        Self::new(self.name.clone(), self.length, notes)
     }
 
     pub fn notes(&self) -> &[ClipNote] {
@@ -241,6 +330,44 @@ mod tests {
         assert_eq!(notes[2].end(), 4.0, "cut off at the loop end");
         assert!(notes.iter().all(|n| n.velocity == 1.0));
         assert_eq!(clip.with_length(2.0).notes().len(), 2);
+    }
+
+    #[test]
+    fn recording_buffers_never_reallocate() {
+        let mut clip = MidiClip::for_recording("take");
+        let capacity = clip.notes.capacity();
+        let note = ClipNote {
+            start: 0.0,
+            length: 1.0,
+            note: 60,
+            velocity: 1.0,
+        };
+        for _ in 0..RECORD_CAPACITY {
+            assert!(clip.push_recorded(note));
+        }
+        assert!(!clip.push_recorded(note), "full: dropped, not grown");
+        assert_eq!(clip.notes.capacity(), capacity);
+        let over = MidiClip::new("x", 4.0, vec![note]).for_overdub();
+        assert!(over.notes.capacity() > RECORD_CAPACITY);
+        assert_eq!(over.notes().len(), 1);
+    }
+
+    #[test]
+    fn quantize_snaps_starts_to_the_grid() {
+        let n = |start| ClipNote {
+            start,
+            length: 0.2,
+            note: 60,
+            velocity: 1.0,
+        };
+        let clip = MidiClip::new("x", 4.0, vec![n(0.1), n(1.13), n(2.6), n(3.95)]);
+        let q = clip.quantized(0.25);
+        let starts: Vec<f64> = q.notes().iter().map(|n| n.start).collect();
+        assert_eq!(starts, [0.0, 0.0, 1.25, 2.5]); // 3.95 wraps round to the start
+        // Lengths are kept (the last note was already cut to fit the loop: 0.05).
+        let mut lengths: Vec<f64> = q.notes().iter().map(|n| n.length).collect();
+        lengths.sort_by(f64::total_cmp);
+        assert!((lengths[0] - 0.05).abs() < 1e-9 && lengths[1..].iter().all(|&l| l == 0.2));
     }
 
     #[test]

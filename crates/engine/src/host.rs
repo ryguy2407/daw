@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crossbeam_queue::ArrayQueue;
 use dsp::Smoother;
 
+use crate::clip::ClipNote;
 use crate::clip::MidiClip;
 use crate::input::InputSource;
+use crate::record::{RecordEvent, RecordState, Recorder};
 use crate::session::{ClipPlayer, ClipState, EventBuf, MAX_SCENES, Quantize};
 use crate::transport::{Metronome, Transport};
 use crate::{AtomicF32, AtomicF64, Instrument};
@@ -83,6 +85,22 @@ pub enum Command {
     SetLaunchQuantize(Quantize),
     /// Stop clips, release notes and remove the instrument and clips from a track.
     ClearTrack(usize),
+    /// Record live notes into a slot. `clip` must come from `MidiClip::for_recording`
+    /// (new recording) or `for_overdub` (adding to the clip already there), so there's
+    /// room for notes. Starts after the count-in if stopped, else at the next launch
+    /// boundary. `bars` = stop by itself after that many bars (new recordings only).
+    Record {
+        track: usize,
+        slot: usize,
+        clip: Box<MidiClip>,
+        overdub: bool,
+        bars: Option<u32>,
+    },
+    /// Finish recording: a new recording ends on the next bar line (and loops from
+    /// there); an overdub ends straight away.
+    StopRecording,
+    /// Bars of count-in before recording, when starting from stopped (0 = none).
+    SetCountIn(u32),
     /// Replace the audio input (None = no input). The old one comes back as garbage.
     SetInput(Option<InputSource>),
     /// Start the transport from the top.
@@ -128,6 +146,10 @@ pub struct HostShared {
     pub clip_states: [AtomicU32; MAX_TRACKS],
     /// How far into its playing clip each track is (beats).
     pub clip_positions: [AtomicF64; MAX_TRACKS],
+    /// Recorded notes and the end of each recording, for the UI to copy.
+    pub recorded: ArrayQueue<RecordEvent>,
+    /// What the recorder is doing (see [`RecordState::pack`]).
+    pub record_state: AtomicU32,
 }
 
 impl HostShared {
@@ -144,6 +166,8 @@ impl HostShared {
             beat: AtomicF64::new(0.0),
             clip_states: std::array::from_fn(|_| AtomicU32::new(ClipState::default().pack())),
             clip_positions: std::array::from_fn(|_| AtomicF64::new(0.0)),
+            recorded: ArrayQueue::new(8192),
+            record_state: AtomicU32::new(0),
         })
     }
 
@@ -209,6 +233,8 @@ pub struct Host {
     /// One track's clip note events for one chunk.
     events: EventBuf,
     launch_quantize: Quantize,
+    recorder: Option<Recorder>,
+    count_in_bars: u32,
     /// All tracks mixed, for one chunk.
     mix: Vec<f32>,
     /// Holds one chunk of input audio, padded with silence if the caller ran short.
@@ -242,6 +268,8 @@ impl Host {
             scratch: vec![0.0; MAX_BLOCK],
             events: EventBuf::new(),
             launch_quantize: Quantize::Bars(1),
+            recorder: None,
+            count_in_bars: 1,
             mix: vec![0.0; MAX_BLOCK],
             in_scratch: vec![0.0; MAX_BLOCK],
             input: None,
@@ -321,6 +349,165 @@ impl Host {
         self.tracks[track].player.launch(slot, at);
     }
 
+    /// Start recording (see [`Command::Record`]).
+    fn start_recording(
+        &mut self,
+        track: usize,
+        slot: usize,
+        mut clip: Box<MidiClip>,
+        overdub: bool,
+        bars: Option<u32>,
+    ) {
+        // One recording at a time: finish any other first.
+        self.end_recording_now();
+        if track >= MAX_TRACKS || slot >= MAX_SCENES {
+            self.throw_away(Garbage::Clip(clip));
+            return;
+        }
+        let per_bar = self.transport.beats_per_bar() as f64;
+        let start = if self.transport.playing() {
+            self.launch_quantize
+                .next(self.transport.beat(), self.transport.beats_per_bar())
+        } else {
+            self.transport
+                .play_from(-(self.count_in_bars as f64) * per_bar);
+            0.0
+        };
+        let overdub = overdub && self.tracks[track].clips[slot].is_some();
+        let end = if overdub {
+            None
+        } else {
+            let length = bars.map(|b| b.max(1) as f64 * per_bar);
+            clip.length = length.unwrap_or(crate::clip::OPEN_LENGTH);
+            length.map(|l| start + l)
+        };
+        if let Some(old) = self.set_clip(track, slot, Some(clip)) {
+            self.throw_away(Garbage::Clip(old));
+        }
+        if !self.tracks[track].player.is_playing_slot(slot) {
+            self.tracks[track].player.launch(Some(slot), start);
+        }
+        self.recorder = Some(Recorder::new(track, slot, start, end, overdub));
+    }
+
+    /// Record button pressed again: see [`Command::StopRecording`].
+    fn stop_recording(&mut self) {
+        let Some(rec) = self.recorder.as_mut() else {
+            return;
+        };
+        let now = self.transport.beat();
+        if rec.overdub || now < rec.start {
+            self.end_recording_now();
+            return;
+        }
+        // End on the next bar line, at least one bar in, and keep a fixed length if
+        // that's sooner.
+        let per_bar = self.transport.beats_per_bar() as f64;
+        let mut end = Quantize::Bars(1)
+            .next(now, self.transport.beats_per_bar())
+            .max(rec.start + per_bar);
+        if let Some(fixed) = rec.end {
+            end = end.min(fixed);
+        }
+        rec.end = Some(end);
+        let (track, slot, start) = (rec.track, rec.slot, rec.start);
+        // Set the loop length now, so playback loops exactly at the end.
+        if let Some(clip) = self.tracks[track].clips[slot].as_mut() {
+            clip.length = end - start;
+        }
+    }
+
+    /// Finish (or cancel, if it hasn't started) the recording right now.
+    fn end_recording_now(&mut self) {
+        let Some(rec) = self.recorder.as_ref() else {
+            return;
+        };
+        let now = self.transport.beat();
+        if now < rec.start && !rec.overdub {
+            // Never started: put things back as they were (an empty slot).
+            let (track, slot) = (rec.track, rec.slot);
+            self.recorder = None;
+            if let Some(old) = self.set_clip(track, slot, None) {
+                self.throw_away(Garbage::Clip(old));
+            }
+            let _ = self.shared.recorded.push(RecordEvent::Ended {
+                track,
+                slot,
+                length: None,
+            });
+            return;
+        }
+        let per_bar = self.transport.beats_per_bar() as f64;
+        let end = rec.end.unwrap_or_else(|| {
+            // Stopped abruptly: round the length up to whole bars.
+            Quantize::Bars(1)
+                .next(now, self.transport.beats_per_bar())
+                .max(rec.start + per_bar)
+        });
+        self.finish_recording(now.min(end), end);
+    }
+
+    /// Close held notes at `at`, fix the clip's length (new recordings end at `end`),
+    /// tidy it and tell the UI.
+    fn finish_recording(&mut self, at: f64, end: f64) {
+        let Some(mut rec) = self.recorder.take() else {
+            return;
+        };
+        let mut closed = [(0u8, 0.0f64, 0.0f64, 0.0f32); 128];
+        let mut count = 0;
+        rec.close_all(at, |n, on, off, v| {
+            closed[count] = (n, on, off, v);
+            count += 1;
+        });
+        for &(note, on, off, velocity) in &closed[..count] {
+            self.record_note(&rec, note, on, off, velocity);
+        }
+        let t = &mut self.tracks[rec.track];
+        let Some(clip) = t.clips[rec.slot].as_mut() else {
+            return;
+        };
+        if !rec.overdub {
+            clip.length = end - rec.start;
+        }
+        clip.tidy();
+        let _ = self.shared.recorded.push(RecordEvent::Ended {
+            track: rec.track,
+            slot: rec.slot,
+            length: Some(clip.length),
+        });
+    }
+
+    /// Add a played note (song positions `on`..`off`) to the clip being recorded.
+    fn record_note(&mut self, rec: &Recorder, note: u8, on: f64, off: f64, velocity: f32) {
+        let t = &mut self.tracks[rec.track];
+        let Some(clip) = t.clips[rec.slot].as_mut() else {
+            return;
+        };
+        let start = if rec.overdub {
+            // Position within the loop as it's playing now.
+            let loop_start = t.player.playing_start().unwrap_or(rec.start);
+            (on - loop_start).rem_euclid(clip.length)
+        } else {
+            on - rec.start
+        };
+        if start >= clip.length {
+            return;
+        }
+        let note = ClipNote {
+            start,
+            length: (off - on).min(clip.length - start),
+            note,
+            velocity,
+        };
+        if clip.push_recorded(note) {
+            let _ = self.shared.recorded.push(RecordEvent::Note {
+                track: rec.track,
+                slot: rec.slot,
+                note,
+            });
+        }
+    }
+
     fn stop_all_clips_now(&mut self) {
         for t in &mut self.tracks {
             t.player.stop_now();
@@ -363,6 +550,12 @@ impl Host {
     }
 
     fn live_note_on(&mut self, note: u8, velocity: f32) {
+        let beat = self.transport.beat();
+        if let Some(rec) = self.recorder.as_mut()
+            && rec.track == self.selected
+        {
+            rec.note_on(note, velocity, beat);
+        }
         let n = note as usize & 127;
         // Already held on another track (e.g. selected a new track mid-note, then hit
         // the same key again): release it there first.
@@ -404,7 +597,18 @@ impl Host {
             };
             match cmd {
                 Command::NoteOn { note, velocity } => self.live_note_on(note, velocity),
-                Command::NoteOff { note } => self.live_note_off(note),
+                Command::NoteOff { note } => {
+                    // Recorded notes end when the key comes up, even if the sustain
+                    // pedal keeps them sounding.
+                    let beat = self.transport.beat();
+                    if let Some(mut rec) = self.recorder.take() {
+                        if let Some((on, off, v)) = rec.note_off(note, beat) {
+                            self.record_note(&rec, note, on, off, v);
+                        }
+                        self.recorder = Some(rec);
+                    }
+                    self.live_note_off(note);
+                }
                 Command::Sustain(down) => {
                     self.pedal_down = down;
                     if !down {
@@ -470,6 +674,15 @@ impl Host {
                     }
                 }
                 Command::SetLaunchQuantize(q) => self.launch_quantize = q,
+                Command::Record {
+                    track,
+                    slot,
+                    clip,
+                    overdub,
+                    bars,
+                } => self.start_recording(track, slot, clip, overdub, bars),
+                Command::StopRecording => self.stop_recording(),
+                Command::SetCountIn(bars) => self.count_in_bars = bars.min(4),
                 Command::ClearTrack(track) if track < MAX_TRACKS => {
                     for slot in 0..MAX_SCENES {
                         if let Some(old) = self.set_clip(track, slot, None) {
@@ -496,6 +709,7 @@ impl Host {
                 }
                 Command::Play => self.transport.play(),
                 Command::Stop => {
+                    self.end_recording_now();
                     self.transport.stop();
                     self.stop_all_clips_now();
                 }
@@ -553,6 +767,13 @@ impl Host {
         let channels = channels.max(1);
         for (i, chunk) in out.chunks_mut(MAX_BLOCK * channels).enumerate() {
             let frames = chunk.len() / channels;
+            // A recording whose end has come: finish it (the clip already loops there).
+            // Done first, before the scratch buffers below are borrowed.
+            if let Some(end) = self.recorder.as_ref().and_then(|r| r.end)
+                && self.transport.beat() >= end
+            {
+                self.finish_recording(end, end);
+            }
             let audio_in: &[f32] = if input.is_empty() {
                 &[]
             } else {
@@ -636,6 +857,13 @@ impl Host {
         self.shared
             .playing
             .store(self.transport.playing(), Ordering::Relaxed);
+        let rec = self
+            .recorder
+            .as_ref()
+            .map(|r| r.state(self.transport.beat()));
+        self.shared
+            .record_state
+            .store(RecordState::pack(rec), Ordering::Relaxed);
         self.shared.beat.set(self.transport.beat());
     }
 
@@ -645,10 +873,10 @@ impl Host {
         // Collect beat positions in a fixed-size array (no allocation).
         let mut beats = [(0usize, false); MAX_BEATS_PER_BLOCK];
         let mut count = 0;
-        let per_bar = transport.beats_per_bar() as u64;
+        let per_bar = transport.beats_per_bar() as i64;
         transport.advance(mono.len(), |offset, n| {
             if count < MAX_BEATS_PER_BLOCK {
-                beats[count] = (offset, n % per_bar == 0);
+                beats[count] = (offset, n.rem_euclid(per_bar) == 0);
                 count += 1;
             }
         });
@@ -1035,6 +1263,170 @@ mod tests {
             }
         }
         assert_eq!((clips, instruments), (2, 1));
+    }
+
+    /// Run the host for `beats` beats at 120 BPM (24 000 samples a beat) in 480-sample
+    /// blocks; returns the output.
+    fn run_beats(host: &mut Host, beats: f64) -> Vec<f32> {
+        let mut out = vec![0.0f32; (beats * 24_000.0).round() as usize];
+        for block in out.chunks_mut(480) {
+            host.process(block, 1);
+        }
+        out
+    }
+
+    fn recorded(shared: &HostShared) -> Vec<RecordEvent> {
+        std::iter::from_fn(|| shared.recorded.pop()).collect()
+    }
+
+    fn rec_note(start: f64, length: f64, note: u8) -> RecordEvent {
+        RecordEvent::Note {
+            track: 0,
+            slot: 1,
+            note: ClipNote {
+                start,
+                length,
+                note,
+                velocity: 1.0,
+            },
+        }
+    }
+
+    fn record(shared: &HostShared, overdub: bool, bars: Option<u32>, clip: MidiClip) {
+        shared.send(Command::Record {
+            track: 0,
+            slot: 1,
+            clip: Box::new(clip),
+            overdub,
+            bars,
+        });
+    }
+
+    #[test]
+    fn records_after_the_count_in_then_plays_it_back() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        record(&shared, false, Some(1), MidiClip::for_recording("take"));
+        // Count-in: one bar of 4/4 before bar 1. A note played then isn't recorded.
+        run_beats(&mut host, 1.0);
+        let state = RecordState::unpack(shared.record_state.load(Ordering::Relaxed)).unwrap();
+        assert!(!state.started, "counting in");
+        note_on(&shared, 50);
+        run_beats(&mut host, 1.0);
+        shared.send(Command::NoteOff { note: 50 });
+        run_beats(&mut host, 2.5); // now at beat 0.5 of bar 1
+        note_on(&shared, 60);
+        run_beats(&mut host, 1.0);
+        shared.send(Command::NoteOff { note: 60 });
+        run_beats(&mut host, 2.0);
+        note_on(&shared, 64); // at beat 3.5, still held when the bar ends
+        let out = run_beats(&mut host, 1.0);
+        assert_eq!(
+            recorded(&shared),
+            [
+                rec_note(0.5, 1.0, 60),
+                rec_note(3.5, 0.5, 64), // closed at the end
+                RecordEvent::Ended {
+                    track: 0,
+                    slot: 1,
+                    length: Some(4.0)
+                },
+            ]
+        );
+        assert_eq!(shared.record_state.load(Ordering::Relaxed), 0);
+        let _ = out;
+        shared.send(Command::NoteOff { note: 64 });
+        // We're at beat 4.5, second time round the loop: the clip now plays what was
+        // recorded on its own: note 60 at loop beats 0.5-1.5, note 64 at 3.5-4.
+        let out = run_beats(&mut host, 4.0);
+        assert_eq!(out[100], 0.5, "recorded note 60 plays back");
+        assert_eq!(out[24_000 + 100], 0.0, "and stops after a beat");
+        assert_eq!(out[72_000 + 100], 0.5, "recorded note 64 plays back");
+    }
+
+    #[test]
+    fn open_recording_ends_on_the_next_bar_line() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        shared.send(Command::Play);
+        run_beats(&mut host, 1.0);
+        // Pressed in bar 1: starts at bar 2 (beat 4).
+        record(&shared, false, None, MidiClip::for_recording("take"));
+        run_beats(&mut host, 3.0);
+        note_on(&shared, 60);
+        run_beats(&mut host, 1.0);
+        shared.send(Command::NoteOff { note: 60 });
+        run_beats(&mut host, 4.5); // beat 9.5, in the second bar of recording
+        shared.send(Command::StopRecording);
+        run_beats(&mut host, 4.0);
+        assert_eq!(
+            recorded(&shared),
+            [
+                rec_note(0.0, 1.0, 60),
+                RecordEvent::Ended {
+                    track: 0,
+                    slot: 1,
+                    length: Some(8.0) // beat 4 to the bar line at beat 12
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn overdub_adds_notes_where_they_fall_in_the_loop() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        let first = ClipNote {
+            start: 0.0,
+            length: 0.5,
+            note: 48,
+            velocity: 1.0,
+        };
+        let clip = MidiClip::new("loop", 4.0, vec![first]);
+        host.set_clip(0, 1, Some(Box::new(clip.clone())));
+        shared.send(Command::LaunchClip { track: 0, slot: 1 });
+        run_beats(&mut host, 5.0); // second time round, beat 1
+        record(&shared, true, None, clip.for_overdub()); // starts at beat 8
+        run_beats(&mut host, 4.0); // beat 9 = loop position 1
+        note_on(&shared, 67);
+        run_beats(&mut host, 0.5);
+        shared.send(Command::NoteOff { note: 67 });
+        run_beats(&mut host, 1.0);
+        shared.send(Command::StopRecording);
+        run_beats(&mut host, 0.1);
+        assert_eq!(
+            recorded(&shared),
+            [
+                rec_note(1.0, 0.5, 67),
+                RecordEvent::Ended {
+                    track: 0,
+                    slot: 1,
+                    length: Some(4.0)
+                },
+            ]
+        );
+        let state = ClipState::unpack(shared.clip_states[0].load(Ordering::Relaxed));
+        assert_eq!(state.playing, Some(1), "keeps playing");
+    }
+
+    #[test]
+    fn stopping_during_the_count_in_cancels() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        record(&shared, false, None, MidiClip::for_recording("take"));
+        run_beats(&mut host, 2.0);
+        shared.send(Command::Stop);
+        run_beats(&mut host, 0.1);
+        assert_eq!(
+            recorded(&shared),
+            [RecordEvent::Ended {
+                track: 0,
+                slot: 1,
+                length: None
+            }]
+        );
+        assert!(host.tracks[0].clips[1].is_none(), "slot emptied again");
+        assert!(matches!(shared.garbage.pop(), Some(Garbage::Clip(_))));
     }
 
     #[test]
