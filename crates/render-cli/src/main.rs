@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use analysis::Report;
 use clap::{Parser, Subcommand};
-use engine::{TestTone, ToneParams, Unit, apply_preset};
+use engine::{PresetFile, TestTone, ToneParams, Unit, apply_preset};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 // Same allocation checker as the app: rendering runs the exact code the audio thread
@@ -58,7 +58,8 @@ enum Command {
     Instrument {
         /// Instrument id (see `render list`).
         id: String,
-        /// Preset name, or "all" to render every preset into the --out directory.
+        /// Preset name, a saved preset .json file, or "all" to render every built-in
+        /// preset into the --out directory.
         /// Without it, the instrument's default settings are used.
         #[arg(long, short)]
         preset: Option<String>,
@@ -227,22 +228,42 @@ fn render_one(
     out: &Path,
 ) -> Result<bool, String> {
     let mut inst = (info.create)(sample_rate as f32);
-    if let Some(name) = preset {
-        let p = info
-            .presets
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(name) || slug(p.name) == slug(name))
-            .ok_or_else(|| {
-                let names: Vec<_> = info.presets.iter().map(|p| p.name).collect();
-                format!("unknown preset '{name}'. Available: {}", names.join(", "))
-            })?;
-        let unknown = apply_preset(inst.as_mut(), p);
-        if !unknown.is_empty() {
-            return Err(format!(
-                "preset '{}' has unknown params {unknown:?}",
-                p.name
-            ));
+    match preset {
+        // A saved preset file (e.g. from the app's presets folder).
+        Some(path) if path.to_lowercase().ends_with(".json") => {
+            let file = PresetFile::load(Path::new(path))?;
+            if file.instrument != info.id {
+                return Err(format!(
+                    "{path} is a '{}' preset, not '{}'",
+                    file.instrument, info.id
+                ));
+            }
+            let loaded = file.to_values(inst.params());
+            if !loaded.unknown.is_empty() {
+                eprintln!("warning: ignoring unknown params {:?}", loaded.unknown);
+            }
+            for (id, v) in loaded.values.into_iter().enumerate() {
+                inst.set_param(id, v);
+            }
         }
+        Some(name) => {
+            let p = info
+                .presets
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name) || slug(p.name) == slug(name))
+                .ok_or_else(|| {
+                    let names: Vec<_> = info.presets.iter().map(|p| p.name).collect();
+                    format!("unknown preset '{name}'. Available: {}", names.join(", "))
+                })?;
+            let unknown = apply_preset(inst.as_mut(), p);
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "preset '{}' has unknown params {unknown:?}",
+                    p.name
+                ));
+            }
+        }
+        None => {}
     }
 
     // Turn the pattern into sample-accurate note on/off events, sorted by time.

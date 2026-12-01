@@ -15,4 +15,5 @@ instruments.workspace = true
 cpal.workspace = true
 eframe.workspace = true
 midir.workspace = true
+directories.workspace = true
 assert_no_alloc.workspace = true

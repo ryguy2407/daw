@@ -70,18 +70,20 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
   `Preset` (key→value pairs, unspecified = default), `apply_preset`; `ParamDef::{to_normalized,from_normalized,format}`;
   `host::Host` (audio-thread side: owns `Box<dyn Instrument>`, drains `Command`s from `HostShared.commands`
   (crossbeam `ArrayQueue`, multi-producer: UI + MIDI), handles sustain pedal, sends swapped-out instruments back on
-  `HostShared.garbage` to be freed by the UI); `AtomicF32`; `TestTone` + `ToneParams` (used by `render tone`).
+  `HostShared.garbage` to be freed by the UI); `preset_file::PresetFile` (JSON: format, instrument, name, params
+  key→value; load clamps, fills defaults, reports unknown keys); `AtomicF32`; `TestTone` + `ToneParams` (used by `render tone`).
 - `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
   New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
   2 detuned osc → SVF with filter env → amp ADSR; voice steal = retrigger in place (phase/filter/level continuous).
-  Factory presets live in code for now; file-based presets come later.
+  Factory presets live in code; user presets are JSON files (see app `presets.rs`).
 - `app` (binary `daw`): `audio.rs` wraps cpal (`AudioOutput::start(device, make_host)`); lists devices with the host
   default always first (ALSA in WSL omits it); stream errors split into fatal vs glitch counters. `midi.rs` (midir;
   note on/off, CC64 sustain, CC120/123), `knob.rs` (knob widget from `ParamDef`), `keys.rs` (Ableton-style QWERTY
-  playing, Z/X octave), `ui.rs` (device/MIDI pickers, instrument + preset pickers, auto knobs). UI keeps its own copy
+  playing, Z/X octave), `presets.rs` (user presets in `directories` data dir `presets/<instrument>/*.json`),
+  `platform.rs` (all `#[cfg]` OS-specific code, e.g. open folder), `ui.rs` (device/MIDI pickers, instrument + preset pickers, auto knobs). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
-- `render-cli` (binary `render`): `render tone …`, `render instrument <id> [--preset name|all] [--transpose n]`
+- `render-cli` (binary `render`): `render tone …`, `render instrument <id> [--preset name|file.json|all] [--transpose n]`
   (built-in demo pattern, sample-accurate events, CPU per voice, "ends silent" check), `render list`,
   `render check file.wav`; writes 32-bit float
   WAV, reads it back, checks silence/NaN/clipping/DC; exits 1 on failure. Render loop runs under

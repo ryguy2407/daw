@@ -5,9 +5,11 @@
 pub mod host;
 pub mod instrument;
 pub mod params;
+pub mod preset_file;
 pub mod tone;
 
 pub use host::{Command, Host, HostShared};
 pub use instrument::{Curve, Instrument, ParamDef, Preset, Unit, apply_preset, param_index};
 pub use params::AtomicF32;
+pub use preset_file::PresetFile;
 pub use tone::{TestTone, ToneParams};

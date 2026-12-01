@@ -9,7 +9,15 @@ use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::audio::{self, AudioOutput, OutputDevice};
 use crate::knob::knob;
-use crate::{keys, midi};
+use crate::presets::{self, UserPreset};
+use crate::{keys, midi, platform};
+
+/// Which preset is loaded: a built-in one or one saved to disk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PresetChoice {
+    Factory(usize),
+    User(usize),
+}
 
 /// Velocity for notes played on the computer keyboard.
 const KEY_VELOCITY: f32 = 0.8;
@@ -35,8 +43,14 @@ pub struct DawApp {
     // thread's instrument is only ever changed by sending commands.
     instrument: &'static InstrumentInfo,
     params: &'static [engine::ParamDef],
-    preset: Option<usize>,
+    /// None once a knob has been changed (the sound no longer matches any preset).
+    preset: Option<PresetChoice>,
     values: Vec<f32>,
+    user_presets: Vec<UserPreset>,
+    /// Problems reading preset files, or the result of the last save.
+    preset_messages: Vec<String>,
+    /// Some(name) while the "save as" box is open.
+    save_name: Option<String>,
 
     // Computer keyboard
     /// MIDI note of the C that the A key plays.
@@ -63,10 +77,14 @@ impl DawApp {
             params: &[],
             preset: None,
             values: Vec::new(),
+            user_presets: Vec::new(),
+            preset_messages: Vec::new(),
+            save_name: None,
             base_note: 60,
             held_keys: HashMap::new(),
         };
         app.reset_values();
+        app.refresh_user_presets();
         app.refresh_devices();
         if let Some(d) = app.devices.first().cloned() {
             app.open_device(&d);
@@ -142,28 +160,159 @@ impl DawApp {
     fn select_instrument(&mut self, info: &'static InstrumentInfo) {
         self.instrument = info;
         self.preset = None;
+        self.save_name = None;
         self.reset_values();
+        self.refresh_user_presets();
         if let Some(out) = &self.output {
             let inst = self.build_instrument(out.sample_rate);
             self.shared.send(Command::SetInstrument(inst));
         }
     }
 
-    fn select_preset(&mut self, index: usize) {
-        let Some(preset) = self.instrument.presets.get(index) else {
-            return;
-        };
-        let params = self.params;
-        self.values = params.iter().map(|p| p.default).collect();
-        for &(key, value) in preset.values {
-            if let Some(i) = engine::param_index(params, key) {
-                self.values[i] = value.clamp(params[i].min, params[i].max);
-            }
-        }
+    fn refresh_user_presets(&mut self) {
+        let (list, errors) = presets::list(self.instrument.id);
+        self.user_presets = list;
+        self.preset_messages = errors;
+    }
+
+    /// Replace every parameter value and send them all to the audio thread.
+    fn apply_values(&mut self, values: Vec<f32>) {
+        self.values = values;
         for (id, &value) in self.values.iter().enumerate() {
             self.shared.send(Command::SetParam { id, value });
         }
-        self.preset = Some(index);
+    }
+
+    fn select_preset(&mut self, choice: PresetChoice) {
+        let params = self.params;
+        match choice {
+            PresetChoice::Factory(i) => {
+                let Some(preset) = self.instrument.presets.get(i) else {
+                    return;
+                };
+                let mut values: Vec<f32> = params.iter().map(|p| p.default).collect();
+                for &(key, value) in preset.values {
+                    if let Some(i) = engine::param_index(params, key) {
+                        values[i] = value.clamp(params[i].min, params[i].max);
+                    }
+                }
+                self.apply_values(values);
+            }
+            PresetChoice::User(i) => {
+                let Some(preset) = self.user_presets.get(i) else {
+                    return;
+                };
+                let loaded = preset.file.to_values(params);
+                self.preset_messages = if loaded.unknown.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![format!(
+                        "'{}' has settings this instrument no longer uses: {}",
+                        preset.name,
+                        loaded.unknown.join(", ")
+                    )]
+                };
+                self.apply_values(loaded.values);
+            }
+        }
+        self.preset = Some(choice);
+    }
+
+    fn preset_name(&self, choice: PresetChoice) -> Option<&str> {
+        match choice {
+            PresetChoice::Factory(i) => self.instrument.presets.get(i).map(|p| p.name),
+            PresetChoice::User(i) => self.user_presets.get(i).map(|p| p.name.as_str()),
+        }
+    }
+
+    /// Returns true if the preset was saved.
+    fn save_preset(&mut self, name: &str) -> bool {
+        let Some(path) = presets::path_for(self.instrument.id, name) else {
+            self.preset_messages = vec!["Please use a name with some letters or numbers.".into()];
+            return false;
+        };
+        let file = engine::PresetFile::from_values(
+            self.instrument.id,
+            name.trim(),
+            self.params,
+            &self.values,
+        );
+        match presets::save(&path, &file) {
+            Ok(()) => {
+                self.refresh_user_presets();
+                self.preset = self
+                    .user_presets
+                    .iter()
+                    .position(|p| p.path == path)
+                    .map(PresetChoice::User);
+                self.preset_messages = vec![format!("Saved {}", path.display())];
+                true
+            }
+            Err(e) => {
+                self.preset_messages = vec![format!("Couldn't save: {e}")];
+                false
+            }
+        }
+    }
+
+    /// The "Save as" row: a name box plus Save/Cancel, with an overwrite check.
+    fn save_row(&mut self, ui: &mut egui::Ui) {
+        let Some(mut name) = self.save_name.take() else {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Save preset…").clicked() {
+                    let start = match self.preset {
+                        Some(PresetChoice::User(_)) => {
+                            self.preset.and_then(|c| self.preset_name(c))
+                        }
+                        _ => None,
+                    };
+                    self.save_name = Some(start.unwrap_or("My Sound").to_string());
+                }
+                if ui
+                    .button("Reload")
+                    .on_hover_text("Re-read preset files (e.g. after copying some in)")
+                    .clicked()
+                {
+                    self.refresh_user_presets();
+                    self.preset = None;
+                }
+                if ui
+                    .button("Open presets folder")
+                    .on_hover_text("Copy .json files here to share presets with the band")
+                    .clicked()
+                    && let Some(dir) = presets::dir(self.instrument.id)
+                    && let Err(e) = platform::open_folder(&dir)
+                {
+                    self.preset_messages = vec![format!("{e} ({})", dir.display())];
+                }
+            });
+            return;
+        };
+
+        let mut keep_open = true;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Name:");
+            let edit = ui.add(egui::TextEdit::singleline(&mut name).desired_width(180.0));
+            if !edit.has_focus() && !edit.lost_focus() {
+                edit.request_focus();
+            }
+            let path = presets::path_for(self.instrument.id, &name);
+            let exists = path.as_ref().is_some_and(|p| p.exists());
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let label = if exists { "Overwrite" } else { "Save" };
+            if (ui.button(label).clicked() || enter) && self.save_preset(&name) {
+                keep_open = false;
+            }
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                keep_open = false;
+            }
+            if exists {
+                ui.colored_label(ui.visuals().warn_fg_color, "A preset with this name exists");
+            }
+        });
+        if keep_open {
+            self.save_name = Some(name);
+        }
     }
 
     fn release_all_keys(&mut self) {
@@ -311,17 +460,31 @@ impl DawApp {
             ui.label("Preset:");
             let current = self
                 .preset
-                .and_then(|i| self.instrument.presets.get(i))
-                .map_or("(custom)", |p| p.name);
+                .and_then(|c| self.preset_name(c))
+                .unwrap_or("(custom)");
             egui::ComboBox::from_id_salt("preset")
                 .selected_text(current)
                 .show_ui(ui, |ui| {
                     for (i, p) in self.instrument.presets.iter().enumerate() {
+                        let choice = PresetChoice::Factory(i);
                         if ui
-                            .selectable_label(self.preset == Some(i), p.name)
+                            .selectable_label(self.preset == Some(choice), p.name)
                             .clicked()
                         {
-                            new_preset = Some(i);
+                            new_preset = Some(choice);
+                        }
+                    }
+                    if !self.user_presets.is_empty() {
+                        ui.separator();
+                        ui.weak("My presets");
+                        for (i, p) in self.user_presets.iter().enumerate() {
+                            let choice = PresetChoice::User(i);
+                            if ui
+                                .selectable_label(self.preset == Some(choice), &p.name)
+                                .clicked()
+                            {
+                                new_preset = Some(choice);
+                            }
                         }
                     }
                 });
@@ -339,8 +502,12 @@ impl DawApp {
         if let Some(info) = new_instrument {
             self.select_instrument(info);
         }
-        if let Some(i) = new_preset {
-            self.select_preset(i);
+        if let Some(choice) = new_preset {
+            self.select_preset(choice);
+        }
+        self.save_row(ui);
+        for msg in &self.preset_messages {
+            ui.weak(msg);
         }
 
         ui.add_space(8.0);

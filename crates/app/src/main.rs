@@ -2,6 +2,8 @@ mod audio;
 mod keys;
 mod knob;
 mod midi;
+mod platform;
+mod presets;
 mod ui;
 
 // In debug builds, swap in an allocator that can detect allocations. Any allocation

@@ -69,5 +69,17 @@ cargo run -p app --example list_devices   # diagnose audio devices
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
 
+## Presets
+
+Save sounds with **Save preset…** in the app. They're JSON files in your user data folder
+(**Open presets folder** shows it):
+
+- Windows: `%APPDATA%\daw\data\presets\<instrument>\`
+- Linux: `~/.local/share/daw/presets/<instrument>/`
+- macOS: `~/Library/Application Support/daw/presets/<instrument>/`
+
+To share a sound, send the `.json` file; the receiver drops it into the same folder and presses
+**Reload**. Render one with `render instrument subtractive --preset path/to/file.json --out x.wav`.
+
 Rendered WAVs go in `renders/` (git-ignored). From Windows, open them via
 `\\wsl$\Ubuntu\home\<user>\projects\daw\renders`, or run `explorer.exe renders` in WSL.
