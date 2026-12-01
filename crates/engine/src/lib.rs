@@ -11,7 +11,7 @@ pub mod tone;
 pub mod transport;
 pub mod wav;
 
-pub use host::{Command, Garbage, Host, HostShared};
+pub use host::{Command, Garbage, Host, HostShared, MAX_TRACKS};
 pub use input::InputSource;
 pub use instrument::{Curve, Instrument, ParamDef, Preset, Unit, apply_preset, param_index};
 pub use params::{AtomicF32, AtomicF64};

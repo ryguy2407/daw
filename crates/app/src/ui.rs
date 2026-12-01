@@ -4,22 +4,18 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use eframe::egui;
-use engine::{Command, Host, HostShared};
-use instruments::{INSTRUMENTS, InstrumentInfo};
+use engine::{Command, Host, HostShared, MAX_TRACKS};
+use instruments::INSTRUMENTS;
 
 use crate::audio::{self, AudioDevice, AudioOutput};
 use crate::input::InputPanel;
-use crate::knob::knob;
-use crate::presets::{self, UserPreset};
+use crate::screenshot::Screenshot;
+use crate::track::{self, TrackUi};
 use crate::transport::TransportPanel;
-use crate::{keys, midi, platform};
+use crate::{keys, midi};
 
-/// Which preset is loaded: a built-in one or one saved to disk.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PresetChoice {
-    Factory(usize),
-    User(usize),
-}
+/// Width of a track column.
+const TRACK_WIDTH: f32 = 130.0;
 
 /// Velocity for notes played on the computer keyboard.
 const KEY_VELOCITY: f32 = 0.8;
@@ -46,18 +42,10 @@ pub struct DawApp {
     /// Play/stop, tempo, metronome.
     transport: TransportPanel,
 
-    // Instrument. The UI keeps its own copy of every parameter value; the audio
-    // thread's instrument is only ever changed by sending commands.
-    instrument: &'static InstrumentInfo,
-    params: &'static [engine::ParamDef],
-    /// None once a knob has been changed (the sound no longer matches any preset).
-    preset: Option<PresetChoice>,
-    values: Vec<f32>,
-    user_presets: Vec<UserPreset>,
-    /// Problems reading preset files, or the result of the last save.
-    preset_messages: Vec<String>,
-    /// Some(name) while the "save as" box is open.
-    save_name: Option<String>,
+    /// The tracks, left to right. Each knows its engine slot.
+    tracks: Vec<TrackUi>,
+    /// Index into `tracks` of the track being edited and played live.
+    current: usize,
 
     // Computer keyboard
     /// MIDI note of the C that the A key plays.
@@ -65,11 +53,12 @@ pub struct DawApp {
     /// Which note each held key started, so releasing it stops the right note even if
     /// the octave changed meanwhile.
     held_keys: HashMap<egui::Key, u8>,
+    /// Dev aid (see screenshot.rs).
+    screenshot: Screenshot,
 }
 
 impl DawApp {
     pub fn new() -> Self {
-        let instrument = &INSTRUMENTS[0];
         let mut app = Self {
             shared: HostShared::new(),
             devices: Vec::new(),
@@ -82,18 +71,12 @@ impl DawApp {
             midi_error: None,
             input: InputPanel::new(),
             transport: TransportPanel::new(),
-            instrument,
-            params: &[],
-            preset: None,
-            values: Vec::new(),
-            user_presets: Vec::new(),
-            preset_messages: Vec::new(),
-            save_name: None,
+            tracks: vec![TrackUi::new(0, &INSTRUMENTS[0])],
+            current: 0,
             base_note: 60,
             held_keys: HashMap::new(),
+            screenshot: Screenshot::from_env(),
         };
-        app.reset_values();
-        app.refresh_user_presets();
         app.refresh_devices();
         if let Some(d) = app.devices.first().cloned() {
             app.open_device(&d);
@@ -106,20 +89,6 @@ impl DawApp {
         app
     }
 
-    fn reset_values(&mut self) {
-        self.params = (self.instrument.create)(48_000.0).params();
-        self.values = self.params.iter().map(|p| p.default).collect();
-    }
-
-    /// A fresh instance of the current instrument with the UI's parameter values.
-    fn build_instrument(&self, sample_rate: f32) -> Box<dyn engine::Instrument> {
-        let mut inst = (self.instrument.create)(sample_rate);
-        for (id, &v) in self.values.iter().enumerate() {
-            inst.set_param(id, v);
-        }
-        inst
-    }
-
     fn refresh_devices(&mut self) {
         self.devices = audio::list_output_devices();
     }
@@ -128,8 +97,16 @@ impl DawApp {
         // Drop the old stream first so two devices aren't both open.
         self.output = None;
         let shared = self.shared.clone();
+        let (tracks, current) = (&self.tracks, self.tracks[self.current].slot);
         let result = AudioOutput::start(&dev.device, |sr| {
-            Host::new(Some(self.build_instrument(sr)), shared, sr)
+            // A fresh engine: put every track back on it before it starts.
+            let mut host = Host::new(None, shared, sr);
+            for t in tracks {
+                t.set_up(&mut host, sr);
+            }
+            host.select_track(current);
+            host.snap_volumes();
+            host
         });
         match result {
             Ok(out) => {
@@ -168,164 +145,6 @@ impl DawApp {
             Err(e) => self.midi_error = Some(e),
         }
         self.midi_selected = Some(port);
-    }
-
-    fn select_instrument(&mut self, info: &'static InstrumentInfo) {
-        self.instrument = info;
-        self.preset = None;
-        self.save_name = None;
-        self.reset_values();
-        self.refresh_user_presets();
-        if let Some(out) = &self.output {
-            let inst = self.build_instrument(out.sample_rate);
-            self.shared.send(Command::SetInstrument(inst));
-        }
-    }
-
-    fn refresh_user_presets(&mut self) {
-        let (list, errors) = presets::list(self.instrument.id);
-        self.user_presets = list;
-        self.preset_messages = errors;
-    }
-
-    /// Replace every parameter value and send them all to the audio thread.
-    fn apply_values(&mut self, values: Vec<f32>) {
-        self.values = values;
-        for (id, &value) in self.values.iter().enumerate() {
-            self.shared.send(Command::SetParam { id, value });
-        }
-    }
-
-    fn select_preset(&mut self, choice: PresetChoice) {
-        let params = self.params;
-        match choice {
-            PresetChoice::Factory(i) => {
-                let Some(preset) = self.instrument.presets.get(i) else {
-                    return;
-                };
-                let mut values: Vec<f32> = params.iter().map(|p| p.default).collect();
-                for &(key, value) in preset.values {
-                    if let Some(i) = engine::param_index(params, key) {
-                        values[i] = value.clamp(params[i].min, params[i].max);
-                    }
-                }
-                self.apply_values(values);
-            }
-            PresetChoice::User(i) => {
-                let Some(preset) = self.user_presets.get(i) else {
-                    return;
-                };
-                let loaded = preset.file.to_values(params);
-                self.preset_messages = if loaded.unknown.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![format!(
-                        "'{}' has settings this instrument no longer uses: {}",
-                        preset.name,
-                        loaded.unknown.join(", ")
-                    )]
-                };
-                self.apply_values(loaded.values);
-            }
-        }
-        self.preset = Some(choice);
-    }
-
-    fn preset_name(&self, choice: PresetChoice) -> Option<&str> {
-        match choice {
-            PresetChoice::Factory(i) => self.instrument.presets.get(i).map(|p| p.name),
-            PresetChoice::User(i) => self.user_presets.get(i).map(|p| p.name.as_str()),
-        }
-    }
-
-    /// Returns true if the preset was saved.
-    fn save_preset(&mut self, name: &str) -> bool {
-        let Some(path) = presets::path_for(self.instrument.id, name) else {
-            self.preset_messages = vec!["Please use a name with some letters or numbers.".into()];
-            return false;
-        };
-        let file = engine::PresetFile::from_values(
-            self.instrument.id,
-            name.trim(),
-            self.params,
-            &self.values,
-        );
-        match presets::save(&path, &file) {
-            Ok(()) => {
-                self.refresh_user_presets();
-                self.preset = self
-                    .user_presets
-                    .iter()
-                    .position(|p| p.path == path)
-                    .map(PresetChoice::User);
-                self.preset_messages = vec![format!("Saved {}", path.display())];
-                true
-            }
-            Err(e) => {
-                self.preset_messages = vec![format!("Couldn't save: {e}")];
-                false
-            }
-        }
-    }
-
-    /// The "Save as" row: a name box plus Save/Cancel, with an overwrite check.
-    fn save_row(&mut self, ui: &mut egui::Ui) {
-        let Some(mut name) = self.save_name.take() else {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Save preset…").clicked() {
-                    let start = match self.preset {
-                        Some(PresetChoice::User(_)) => {
-                            self.preset.and_then(|c| self.preset_name(c))
-                        }
-                        _ => None,
-                    };
-                    self.save_name = Some(start.unwrap_or("My Sound").to_string());
-                }
-                if ui
-                    .button("Reload")
-                    .on_hover_text("Re-read preset files (e.g. after copying some in)")
-                    .clicked()
-                {
-                    self.refresh_user_presets();
-                    self.preset = None;
-                }
-                if ui
-                    .button("Open presets folder")
-                    .on_hover_text("Copy .json files here to share presets with the band")
-                    .clicked()
-                    && let Some(dir) = presets::dir(self.instrument.id)
-                    && let Err(e) = platform::open_folder(&dir)
-                {
-                    self.preset_messages = vec![format!("{e} ({})", dir.display())];
-                }
-            });
-            return;
-        };
-
-        let mut keep_open = true;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Name:");
-            let edit = ui.add(egui::TextEdit::singleline(&mut name).desired_width(180.0));
-            if !edit.has_focus() && !edit.lost_focus() {
-                edit.request_focus();
-            }
-            let path = presets::path_for(self.instrument.id, &name);
-            let exists = path.as_ref().is_some_and(|p| p.exists());
-            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let label = if exists { "Overwrite" } else { "Save" };
-            if (ui.button(label).clicked() || enter) && self.save_preset(&name) {
-                keep_open = false;
-            }
-            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                keep_open = false;
-            }
-            if exists {
-                ui.colored_label(ui.visuals().warn_fg_color, "A preset with this name exists");
-            }
-        });
-        if keep_open {
-            self.save_name = Some(name);
-        }
     }
 
     fn release_all_keys(&mut self) {
@@ -451,96 +270,156 @@ impl DawApp {
         }
 
         let sample_rate = self.output.as_ref().map(|o| o.sample_rate);
-        self.input
-            .ui(ui, &self.shared, sample_rate, self.instrument.uses_input);
+        let needs_input = self.tracks.iter().any(|t| t.instrument.uses_input);
+        self.input.ui(ui, &self.shared, sample_rate, needs_input);
     }
 
-    fn instrument_section(&mut self, ui: &mut egui::Ui) {
-        let mut new_instrument = None;
-        let mut new_preset = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Instrument:");
-            egui::ComboBox::from_id_salt("instrument")
-                .selected_text(self.instrument.name)
-                .show_ui(ui, |ui| {
-                    for info in INSTRUMENTS {
-                        let selected = std::ptr::eq(info, self.instrument);
-                        if ui
-                            .selectable_label(selected, info.name)
-                            .on_hover_text(info.description)
-                            .clicked()
-                        {
-                            new_instrument = Some(info);
-                        }
-                    }
-                });
-            ui.label("Preset:");
-            let current = self
-                .preset
-                .and_then(|c| self.preset_name(c))
-                .unwrap_or("(custom)");
-            egui::ComboBox::from_id_salt("preset")
-                .selected_text(current)
-                .show_ui(ui, |ui| {
-                    for (i, p) in self.instrument.presets.iter().enumerate() {
-                        let choice = PresetChoice::Factory(i);
-                        if ui
-                            .selectable_label(self.preset == Some(choice), p.name)
-                            .clicked()
-                        {
-                            new_preset = Some(choice);
-                        }
-                    }
-                    if !self.user_presets.is_empty() {
-                        ui.separator();
-                        ui.weak("My presets");
-                        for (i, p) in self.user_presets.iter().enumerate() {
-                            let choice = PresetChoice::User(i);
-                            if ui
-                                .selectable_label(self.preset == Some(choice), &p.name)
-                                .clicked()
-                            {
-                                new_preset = Some(choice);
-                            }
-                        }
-                    }
-                });
+    fn sample_rate(&self) -> Option<f32> {
+        self.output.as_ref().map(|o| o.sample_rate)
+    }
+
+    fn select_track(&mut self, index: usize) {
+        self.current = index.min(self.tracks.len() - 1);
+        self.shared
+            .send(Command::SelectTrack(self.tracks[self.current].slot));
+    }
+
+    fn add_track(&mut self) {
+        let Some(slot) = (0..MAX_TRACKS).find(|s| self.tracks.iter().all(|t| t.slot != *s)) else {
+            return;
+        };
+        let track = TrackUi::new(slot, &INSTRUMENTS[0]);
+        // The engine slot may have been used by a removed track: reset its volume.
+        self.shared.send(Command::SetTrackVolume {
+            track: slot,
+            gain: track.gain(),
+        });
+        self.shared.send(Command::SetTrackMute {
+            track: slot,
+            muted: false,
+        });
+        self.tracks.push(track);
+        self.select_track(self.tracks.len() - 1);
+        self.send_instrument(self.current);
+    }
+
+    /// Send the current instrument of `tracks[index]` to the engine.
+    fn send_instrument(&self, index: usize) {
+        if let Some(sr) = self.sample_rate() {
+            self.tracks[index].send_instrument(&self.shared, sr);
+        }
+    }
+
+    fn remove_track(&mut self, index: usize) {
+        if self.tracks.len() <= 1 {
+            return;
+        }
+        let track = self.tracks.remove(index);
+        self.shared.send(Command::SetInstrument {
+            track: track.slot,
+            instrument: None,
+        });
+        let current = if self.current > index || self.current == self.tracks.len() {
+            self.current.saturating_sub(1)
+        } else {
+            self.current
+        };
+        self.select_track(current);
+    }
+
+    /// The tracks as columns, like Ableton's Session View: click a name to select it
+    /// (the selected track gets the keyboard and the knobs below).
+    fn tracks_section(&mut self, ui: &mut egui::Ui) {
+        let mut select = None;
+        let mut remove = None;
+        let can_remove = self.tracks.len() > 1;
+        egui::ScrollArea::horizontal().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                for (i, t) in self.tracks.iter_mut().enumerate() {
+                    let level = t.read_meter(&self.shared);
+                    let selected = i == self.current;
+                    let frame = egui::Frame::group(ui.style()).fill(if selected {
+                        ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+                    } else {
+                        ui.visuals().faint_bg_color
+                    });
+                    frame.show(ui, |ui| {
+                        ui.set_width(TRACK_WIDTH);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let name = egui::Button::selectable(selected, t.name())
+                                    .truncate()
+                                    .min_size(egui::vec2(TRACK_WIDTH - 24.0, 0.0));
+                                if ui.add_sized([TRACK_WIDTH - 24.0, 18.0], name).clicked() {
+                                    select = Some(i);
+                                }
+                                if ui
+                                    .add_enabled(can_remove, egui::Button::new("✕").small())
+                                    .on_hover_text("Remove track")
+                                    .clicked()
+                                {
+                                    remove = Some(i);
+                                }
+                            });
+                            track::meter(ui, level, TRACK_WIDTH);
+                            ui.horizontal(|ui| {
+                                let vol = ui.add(
+                                    egui::DragValue::new(&mut t.volume_db)
+                                        .range(track::MIN_DB..=track::MAX_DB)
+                                        .speed(0.3)
+                                        .max_decimals(1)
+                                        .custom_formatter(|db, _| {
+                                            if db <= track::MIN_DB as f64 {
+                                                "-inf dB".into()
+                                            } else {
+                                                format!("{db:.1} dB")
+                                            }
+                                        }),
+                                );
+                                if vol.double_clicked() {
+                                    t.volume_db = 0.0;
+                                }
+                                if vol.changed() || vol.double_clicked() {
+                                    self.shared.send(Command::SetTrackVolume {
+                                        track: t.slot,
+                                        gain: t.gain(),
+                                    });
+                                }
+                                if ui
+                                    .toggle_value(&mut t.muted, "M")
+                                    .on_hover_text("Mute")
+                                    .changed()
+                                {
+                                    self.shared.send(Command::SetTrackMute {
+                                        track: t.slot,
+                                        muted: t.muted,
+                                    });
+                                }
+                            });
+                        });
+                    });
+                }
+                if self.tracks.len() < MAX_TRACKS && ui.button("+ Track").clicked() {
+                    self.add_track();
+                }
+            });
+        });
+        if let Some(i) = remove {
+            self.remove_track(i);
+        } else if let Some(i) = select {
+            self.select_track(i);
+        }
+        ui.horizontal(|ui| {
             if ui
                 .button("Panic")
-                .on_hover_text("Silence all notes immediately")
+                .on_hover_text("Silence all notes on all tracks immediately")
                 .clicked()
             {
                 self.release_all_keys();
                 self.shared.send(Command::Panic);
             }
             let voices = self.shared.active_voices.load(Ordering::Relaxed);
-            ui.weak(format!("{voices} voice(s)"));
-        });
-        if let Some(info) = new_instrument {
-            self.select_instrument(info);
-        }
-        if let Some(choice) = new_preset {
-            self.select_preset(choice);
-        }
-        self.save_row(ui);
-        for msg in &self.preset_messages {
-            ui.weak(msg);
-        }
-
-        ui.add_space(8.0);
-        // Knobs are generated from the instrument's parameter list. They wrap onto new
-        // rows as the window narrows, which suits tiling window managers.
-        let params = self.params;
-        ui.horizontal_wrapped(|ui| {
-            for (id, def) in params.iter().enumerate() {
-                if knob(ui, def, &mut self.values[id]) {
-                    self.shared.send(Command::SetParam {
-                        id,
-                        value: self.values[id],
-                    });
-                    self.preset = None; // edited: no longer exactly the preset
-                }
-            }
+            ui.weak(format!("{voices} voice(s) in total"));
         });
     }
 }
@@ -549,6 +428,7 @@ impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.handle_keys(&ctx);
+        self.screenshot.update(&ctx);
         // Free any instrument the audio thread has swapped out.
         self.shared.collect_garbage();
         // Redraw a few times a second so the voice count stays current.
@@ -563,7 +443,10 @@ impl eframe::App for DawApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.device_section(ui);
                 ui.separator();
-                self.instrument_section(ui);
+                self.tracks_section(ui);
+                ui.separator();
+                let sample_rate = self.sample_rate();
+                self.tracks[self.current].editor_ui(ui, &self.shared, sample_rate);
                 ui.separator();
                 ui.weak(format!(
                     "Play: A–L white keys, W E T Y U O black keys · Z/X octave (A = {}) · \

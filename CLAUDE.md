@@ -64,7 +64,7 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
 ### Current state (milestone 5 in progress: Session View)
-Milestone 5 plan: (1) transport + metronome ✅ (2) multiple tracks, each with its own instrument
+Milestone 5 plan: (1) transport + metronome ✅ (2) multiple tracks, each with its own instrument ✅
 (3) MIDI clips + clip grid, quantised launch (next bar), scenes (4) record MIDI into clips (count-in,
 overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchpad / APC Mini).
 
@@ -80,8 +80,13 @@ overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchp
   rate conversion), `midi_to_hz`/`hz_to_midi`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`),
   `Preset` (key→value pairs, unspecified = default), `apply_preset`; `ParamDef::{to_normalized,from_normalized,format}`;
-  `host::Host` (audio-thread side: owns `Box<dyn Instrument>`, drains `Command`s from `HostShared.commands`
-  (crossbeam `ArrayQueue`, multi-producer: UI + MIDI), handles sustain pedal, sends swapped-out instruments and inputs back on
+  `host::Host` (audio-thread side: `MAX_TRACKS` (16) pre-made track slots, each an optional `Box<dyn Instrument>` +
+  smoothed volume/mute, summed into a mono mix; drains `Command`s from `HostShared.commands`
+  (crossbeam `ArrayQueue`, multi-producer: UI + MIDI). Track-specific commands carry `track` (slot index);
+  live `NoteOn/NoteOff/Sustain` go to the selected track (`SelectTrack`), and each note-off goes to the track that
+  got its note-on (`live_notes`), so switching tracks never sticks notes. `set_instrument/set_track_volume/...`
+  methods set up a fresh Host before it starts. Per-track `track_peaks`/`track_voices` atomics. Handles sustain
+  pedal, sends swapped-out instruments (incl. ones sent to a nonexistent track) and inputs back on
   `HostShared.garbage` (`Garbage` enum) to be freed by the UI; optional `InputSource` set by `Command::SetInput`:
   `Live` (rtrb ring buffer from a mic thread, adaptive jitter buffer: safety level doubles when dry, unused delay
   trimmed with a crossfade every 0.5 s, relaxes every 10 s) or `Loop` (WAV in memory); `input_peak`/`input_glitches`
@@ -114,7 +119,10 @@ overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchp
   note on/off, CC64 sustain, CC120/123), `knob.rs` (knob widget from `ParamDef`), `keys.rs` (Ableton-style QWERTY
   playing, Z/X octave), `presets.rs` (user presets in `directories` data dir `presets/<instrument>/*.json`),
   `platform.rs` (all `#[cfg]` OS-specific code, e.g. open folder), `transport.rs` (top bar: play/stop + space,
-  BPM drag + tap tempo, beats/bar, metronome, bar.beat + beat lights; re-sent with `apply` when a new Host starts), `ui.rs` (device/MIDI pickers, instrument + preset pickers, auto knobs). UI keeps its own copy
+  BPM drag + tap tempo, beats/bar, metronome, bar.beat + beat lights; re-sent with `apply` when a new Host starts), `track.rs` (`TrackUi`: one track's instrument, preset/knob values,
+  volume dB + mute, meter; `set_up` rebuilds it on a new Host), `ui.rs` (device/MIDI pickers, track columns
+  (select, meter, volume, mute, remove, + Track; slots reused), selected track's editor below), `screenshot.rs`
+  (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
 - `render-cli` (binary `render`): `render tone …`, `render instrument <id> [--preset name|file.json|all] [--midi file.mid]

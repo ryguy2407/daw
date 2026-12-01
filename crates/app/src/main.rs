@@ -5,6 +5,8 @@ mod knob;
 mod midi;
 mod platform;
 mod presets;
+mod screenshot;
+mod track;
 mod transport;
 mod ui;
 

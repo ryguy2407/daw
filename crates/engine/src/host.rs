@@ -1,5 +1,5 @@
-//! Hosts one instrument (plus the transport and metronome) on the audio thread, fed
-//! by a lock-free command queue.
+//! The engine on the audio thread: a set of tracks (each with an instrument), the
+//! transport and the metronome, fed by a lock-free command queue.
 //!
 //! Any thread (UI, MIDI) can push [`Command`]s; the audio thread applies them at the
 //! start of each buffer. Nothing here blocks or allocates on the audio thread.
@@ -8,13 +8,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crossbeam_queue::ArrayQueue;
+use dsp::Smoother;
 
 use crate::input::InputSource;
 use crate::transport::{Metronome, Transport};
 use crate::{AtomicF32, AtomicF64, Instrument};
 
+/// Most tracks the engine can hold. Slots are created up front (empty ones cost
+/// nothing), so adding a track never allocates on the audio thread.
+pub const MAX_TRACKS: usize = 16;
+
 /// A message to the audio thread.
 pub enum Command {
+    /// Live playing (computer keyboard, MIDI keyboard) goes to the selected track.
+    /// A note-off always goes to the track that got the note-on, so switching tracks
+    /// while holding a note can't leave it stuck.
     NoteOn {
         note: u8,
         velocity: f32,
@@ -22,20 +30,35 @@ pub enum Command {
     NoteOff {
         note: u8,
     },
-    SetParam {
-        id: usize,
-        value: f32,
-    },
     /// Sustain pedal down (true) or up (false). While down, released notes keep
     /// sounding until the pedal comes up.
     Sustain(bool),
-    /// Release every note (they fade out normally).
+    /// Which track live playing goes to.
+    SelectTrack(usize),
+    /// Release every note on every track (they fade out normally).
     AllNotesOff,
-    /// Silence immediately.
+    /// Silence every track immediately.
     Panic,
-    /// Replace the instrument. The old one is sent back on the garbage queue so it's
-    /// freed on a non-audio thread.
-    SetInstrument(Box<dyn Instrument>),
+    SetParam {
+        track: usize,
+        id: usize,
+        value: f32,
+    },
+    /// Put an instrument on a track (None = empty the track). The old one is sent back
+    /// on the garbage queue so it's freed on a non-audio thread.
+    SetInstrument {
+        track: usize,
+        instrument: Option<Box<dyn Instrument>>,
+    },
+    /// Track volume as a linear gain (1.0 = unchanged). Smoothed, so no zipper noise.
+    SetTrackVolume {
+        track: usize,
+        gain: f32,
+    },
+    SetTrackMute {
+        track: usize,
+        muted: bool,
+    },
     /// Replace the audio input (None = no input). The old one comes back as garbage.
     SetInput(Option<InputSource>),
     /// Start the transport from the top.
@@ -61,7 +84,13 @@ pub enum Garbage {
 pub struct HostShared {
     pub commands: ArrayQueue<Command>,
     pub garbage: ArrayQueue<Garbage>,
+    /// Sounding voices, all tracks together.
     pub active_voices: AtomicU32,
+    /// Sounding voices per track.
+    pub track_voices: [AtomicU32; MAX_TRACKS],
+    /// Loudest output sample per track since the UI last read it (the UI resets them),
+    /// after the track's volume. For level meters.
+    pub track_peaks: [AtomicF32; MAX_TRACKS],
     /// Loudest input sample since the UI last read it (the UI resets it to 0).
     pub input_peak: AtomicF32,
     /// Count of live-input hiccups (ran dry / skipped ahead).
@@ -76,8 +105,10 @@ impl HostShared {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             commands: ArrayQueue::new(1024),
-            garbage: ArrayQueue::new(8),
+            garbage: ArrayQueue::new(64),
             active_voices: AtomicU32::new(0),
+            track_voices: std::array::from_fn(|_| AtomicU32::new(0)),
+            track_peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
             input_peak: AtomicF32::new(0.0),
             input_glitches: AtomicU32::new(0),
             playing: AtomicBool::new(false),
@@ -103,13 +134,45 @@ const MAX_BLOCK: usize = 1024;
 const MAX_COMMANDS_PER_BLOCK: usize = 256;
 /// Most beats that can start within one block (999 BPM at 8 kHz is ~2).
 const MAX_BEATS_PER_BLOCK: usize = 16;
+/// How quickly volume and mute changes take effect (ms).
+const VOLUME_SMOOTH_MS: f32 = 5.0;
+/// `live_notes` value for "not held".
+const NO_TRACK: u8 = u8::MAX;
+
+/// One track: an instrument plus its volume and mute.
+struct Track {
+    instrument: Option<Box<dyn Instrument>>,
+    volume: f32,
+    muted: bool,
+    /// The gain actually applied, gliding towards `volume` (or 0 when muted).
+    gain: Smoother,
+}
+
+impl Track {
+    fn new(sample_rate: f32) -> Self {
+        Self {
+            instrument: None,
+            volume: 1.0,
+            muted: false,
+            gain: Smoother::new(1.0, VOLUME_SMOOTH_MS, sample_rate),
+        }
+    }
+
+    fn update_gain(&mut self) {
+        self.gain
+            .set_target(if self.muted { 0.0 } else { self.volume });
+    }
+}
 
 /// The audio-thread side. Create it off the audio thread, then move it into the
 /// audio callback.
 pub struct Host {
-    instrument: Option<Box<dyn Instrument>>,
+    tracks: Vec<Track>,
     shared: Arc<HostShared>,
+    /// One track's output for one chunk.
     scratch: Vec<f32>,
+    /// All tracks mixed, for one chunk.
+    mix: Vec<f32>,
     /// Holds one chunk of input audio, padded with silence if the caller ran short.
     in_scratch: Vec<f32>,
     /// Where live/looped input comes from (render CLI passes input directly instead).
@@ -119,29 +182,128 @@ pub struct Host {
     sample_rate: f32,
     transport: Transport,
     metronome: Metronome,
+    /// Track that live playing goes to.
+    selected: usize,
+    /// For each note held from a keyboard: the track it was sent to (or NO_TRACK).
+    live_notes: [u8; 128],
     pedal_down: bool,
     /// Notes released while the pedal was down, waiting for pedal-up.
     sustained: [bool; 128],
 }
 
 impl Host {
+    /// A host with `instrument` (if any) on track 0, which is selected.
     pub fn new(
         instrument: Option<Box<dyn Instrument>>,
         shared: Arc<HostShared>,
         sample_rate: f32,
     ) -> Self {
-        Self {
-            instrument,
+        let mut host = Self {
+            tracks: (0..MAX_TRACKS).map(|_| Track::new(sample_rate)).collect(),
             shared,
             scratch: vec![0.0; MAX_BLOCK],
+            mix: vec![0.0; MAX_BLOCK],
             in_scratch: vec![0.0; MAX_BLOCK],
             input: None,
             source_scratch: vec![0.0; MAX_BLOCK],
             sample_rate,
             transport: Transport::new(sample_rate),
             metronome: Metronome::new(sample_rate),
+            selected: 0,
+            live_notes: [NO_TRACK; 128],
             pedal_down: false,
             sustained: [false; 128],
+        };
+        if let Some(inst) = instrument {
+            host.set_instrument(0, Some(inst));
+        }
+        host
+    }
+
+    /// Put an instrument on a track, returning the old one. Use directly before the
+    /// host is handed to the audio thread; afterwards, send [`Command::SetInstrument`].
+    pub fn set_instrument(
+        &mut self,
+        track: usize,
+        instrument: Option<Box<dyn Instrument>>,
+    ) -> Option<Box<dyn Instrument>> {
+        let Some(t) = self.tracks.get_mut(track) else {
+            // No such track: hand it straight back, so it's freed off the audio thread.
+            return instrument;
+        };
+        let mut instrument = instrument;
+        if let Some(inst) = instrument.as_mut() {
+            inst.set_sample_rate(self.sample_rate);
+        }
+        std::mem::replace(&mut t.instrument, instrument)
+    }
+
+    pub fn set_track_volume(&mut self, track: usize, gain: f32) {
+        if let Some(t) = self.tracks.get_mut(track)
+            && gain.is_finite()
+        {
+            t.volume = gain.clamp(0.0, 4.0);
+            t.update_gain();
+        }
+    }
+
+    pub fn set_track_mute(&mut self, track: usize, muted: bool) {
+        if let Some(t) = self.tracks.get_mut(track) {
+            t.muted = muted;
+            t.update_gain();
+        }
+    }
+
+    pub fn select_track(&mut self, track: usize) {
+        if track < MAX_TRACKS {
+            self.selected = track;
+        }
+    }
+
+    /// Settle every track's volume straight away (no glide), e.g. before starting.
+    pub fn snap_volumes(&mut self) {
+        for t in &mut self.tracks {
+            let target = if t.muted { 0.0 } else { t.volume };
+            t.gain.snap(target);
+        }
+    }
+
+    fn instrument(&mut self, track: usize) -> Option<&mut Box<dyn Instrument>> {
+        self.tracks.get_mut(track)?.instrument.as_mut()
+    }
+
+    fn live_note_on(&mut self, note: u8, velocity: f32) {
+        let n = note as usize & 127;
+        // Already held on another track (e.g. selected a new track mid-note, then hit
+        // the same key again): release it there first.
+        let old = self.live_notes[n];
+        if old != NO_TRACK
+            && old as usize != self.selected
+            && let Some(inst) = self.instrument(old as usize)
+        {
+            inst.note_off(note);
+        }
+        self.sustained[n] = false;
+        self.live_notes[n] = self.selected as u8;
+        let selected = self.selected;
+        if let Some(inst) = self.instrument(selected) {
+            inst.note_on(note, velocity);
+        }
+    }
+
+    fn live_note_off(&mut self, note: u8) {
+        let n = note as usize & 127;
+        if self.pedal_down {
+            self.sustained[n] = true;
+            return;
+        }
+        let track = match self.live_notes[n] {
+            NO_TRACK => self.selected,
+            t => t as usize,
+        };
+        self.live_notes[n] = NO_TRACK;
+        if let Some(inst) = self.instrument(track) {
+            inst.note_off(note);
         }
     }
 
@@ -151,12 +313,49 @@ impl Host {
                 break;
             };
             match cmd {
-                Command::SetInstrument(mut new) => {
-                    new.set_sample_rate(self.sample_rate);
-                    if let Some(old) = self.instrument.replace(new) {
+                Command::NoteOn { note, velocity } => self.live_note_on(note, velocity),
+                Command::NoteOff { note } => self.live_note_off(note),
+                Command::Sustain(down) => {
+                    self.pedal_down = down;
+                    if !down {
+                        for note in 0..128u8 {
+                            if std::mem::take(&mut self.sustained[note as usize]) {
+                                self.live_note_off(note);
+                            }
+                        }
+                    }
+                }
+                Command::SelectTrack(track) => self.select_track(track),
+                Command::AllNotesOff => {
+                    self.sustained = [false; 128];
+                    self.live_notes = [NO_TRACK; 128];
+                    for t in &mut self.tracks {
+                        if let Some(inst) = t.instrument.as_mut() {
+                            (0..128).for_each(|n| inst.note_off(n));
+                        }
+                    }
+                }
+                Command::Panic => {
+                    self.sustained = [false; 128];
+                    self.live_notes = [NO_TRACK; 128];
+                    for t in &mut self.tracks {
+                        if let Some(inst) = t.instrument.as_mut() {
+                            inst.reset();
+                        }
+                    }
+                }
+                Command::SetParam { track, id, value } => {
+                    if let Some(inst) = self.instrument(track) {
+                        inst.set_param(id, value);
+                    }
+                }
+                Command::SetInstrument { track, instrument } => {
+                    if let Some(old) = self.set_instrument(track, instrument) {
                         self.throw_away(Garbage::Instrument(old));
                     }
                 }
+                Command::SetTrackVolume { track, gain } => self.set_track_volume(track, gain),
+                Command::SetTrackMute { track, muted } => self.set_track_mute(track, muted),
                 Command::SetInput(new) => {
                     if let Some(old) = std::mem::replace(&mut self.input, new) {
                         self.throw_away(Garbage::Input(old));
@@ -167,41 +366,6 @@ impl Host {
                 Command::SetTempo(bpm) => self.transport.set_bpm(bpm),
                 Command::SetBeatsPerBar(n) => self.transport.set_beats_per_bar(n),
                 Command::SetMetronome(on) => self.metronome.enabled = on,
-                cmd => {
-                    let Some(inst) = self.instrument.as_mut() else {
-                        continue;
-                    };
-                    match cmd {
-                        Command::NoteOn { note, velocity } => {
-                            self.sustained[note as usize & 127] = false;
-                            inst.note_on(note, velocity);
-                        }
-                        Command::NoteOff { note } if self.pedal_down => {
-                            self.sustained[note as usize & 127] = true;
-                        }
-                        Command::NoteOff { note } => inst.note_off(note),
-                        Command::Sustain(down) => {
-                            self.pedal_down = down;
-                            if !down {
-                                for (note, held) in self.sustained.iter_mut().enumerate() {
-                                    if std::mem::take(held) {
-                                        inst.note_off(note as u8);
-                                    }
-                                }
-                            }
-                        }
-                        Command::SetParam { id, value } => inst.set_param(id, value),
-                        Command::AllNotesOff => {
-                            self.sustained = [false; 128];
-                            (0..128).for_each(|n| inst.note_off(n));
-                        }
-                        Command::Panic => {
-                            self.sustained = [false; 128];
-                            inst.reset();
-                        }
-                        _ => unreachable!("handled above"),
-                    }
-                }
             }
         }
     }
@@ -245,23 +409,14 @@ impl Host {
         self.source_scratch = buf;
     }
 
-    /// Like [`process`](Self::process), also giving the instrument mono input audio, one
-    /// sample per output frame. Pass `&[]` for no input; if `input` is shorter than
+    /// Like [`process`](Self::process), also giving the instruments mono input audio,
+    /// one sample per output frame. Pass `&[]` for no input; if `input` is shorter than
     /// the buffer, the rest is treated as silence.
     pub fn process_with_input(&mut self, input: &[f32], out: &mut [f32], channels: usize) {
         self.handle_commands();
         let channels = channels.max(1);
         for (i, chunk) in out.chunks_mut(MAX_BLOCK * channels).enumerate() {
             let frames = chunk.len() / channels;
-            let mono = &mut self.scratch[..frames];
-            let Some(inst) = self.instrument.as_mut() else {
-                mono.fill(0.0);
-                Self::add_clicks(&mut self.transport, &mut self.metronome, mono);
-                for (frame, &s) in chunk.chunks_exact_mut(channels).zip(mono.iter()) {
-                    frame.fill(s);
-                }
-                continue;
-            };
             let audio_in: &[f32] = if input.is_empty() {
                 &[]
             } else {
@@ -272,16 +427,39 @@ impl Host {
                 buf[have.len()..].fill(0.0);
                 buf
             };
-            inst.process(audio_in, mono);
-            Self::add_clicks(&mut self.transport, &mut self.metronome, mono);
-            for (frame, &s) in chunk.chunks_exact_mut(channels).zip(mono.iter()) {
+            let mix = &mut self.mix[..frames];
+            mix.fill(0.0);
+            for (t, track) in self.tracks.iter_mut().enumerate() {
+                let Some(inst) = track.instrument.as_mut() else {
+                    continue;
+                };
+                let buf = &mut self.scratch[..frames];
+                inst.process(audio_in, buf);
+                let mut peak = 0.0f32;
+                for (m, &s) in mix.iter_mut().zip(buf.iter()) {
+                    let s = s * track.gain.tick();
+                    peak = peak.max(s.abs());
+                    *m += s;
+                }
+                let meter = &self.shared.track_peaks[t];
+                if peak > meter.get() {
+                    meter.set(peak);
+                }
+            }
+            Self::add_clicks(&mut self.transport, &mut self.metronome, mix);
+            for (frame, &s) in chunk.chunks_exact_mut(channels).zip(mix.iter()) {
                 frame.fill(s);
             }
         }
-        let voices = self.instrument.as_ref().map_or(0, |i| i.active_voices());
+        let mut total = 0;
+        for (t, track) in self.tracks.iter().enumerate() {
+            let voices = track.instrument.as_ref().map_or(0, |i| i.active_voices());
+            self.shared.track_voices[t].store(voices as u32, Ordering::Relaxed);
+            total += voices;
+        }
         self.shared
             .active_voices
-            .store(voices as u32, Ordering::Relaxed);
+            .store(total as u32, Ordering::Relaxed);
         self.shared
             .playing
             .store(self.transport.playing(), Ordering::Relaxed);
@@ -408,7 +586,10 @@ mod tests {
     fn swapped_instrument_comes_back_as_garbage() {
         let shared = HostShared::new();
         let mut host = Host::new(Some(Box::new(Dummy { held: 0 })), shared.clone(), 48_000.0);
-        shared.send(Command::SetInstrument(Box::new(Dummy { held: 0 })));
+        shared.send(Command::SetInstrument {
+            track: 0,
+            instrument: Some(Box::new(Dummy { held: 0 })),
+        });
         host.process(&mut [0.0; 64], 1);
         assert_eq!(shared.garbage.len(), 1);
         shared.collect_garbage();
@@ -449,6 +630,135 @@ mod tests {
                 "no clicks once stopped"
             );
         }
+    }
+
+    fn dummy() -> Option<Box<dyn Instrument>> {
+        Some(Box::new(Dummy { held: 0 }))
+    }
+
+    fn note_on(shared: &HostShared, note: u8) {
+        shared.send(Command::NoteOn {
+            note,
+            velocity: 1.0,
+        });
+    }
+
+    #[test]
+    fn tracks_are_mixed_and_live_notes_go_to_the_selected_track() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        host.set_instrument(3, dummy());
+        let mut buf = [0.0f32; 64];
+        note_on(&shared, 60);
+        host.process(&mut buf, 1);
+        assert_eq!(buf[63], 0.5, "track 0 only");
+        shared.send(Command::SelectTrack(3));
+        note_on(&shared, 64);
+        host.process(&mut buf, 1);
+        assert_eq!(buf[63], 1.0, "both tracks sounding, mixed");
+        assert_eq!(shared.track_voices[0].load(Ordering::Relaxed), 1);
+        assert_eq!(shared.track_voices[3].load(Ordering::Relaxed), 1);
+        assert_eq!(shared.active_voices.load(Ordering::Relaxed), 2);
+        // Releasing note 60 while track 3 is selected still releases it on track 0.
+        shared.send(Command::NoteOff { note: 60 });
+        host.process(&mut buf, 1);
+        assert_eq!(shared.track_voices[0].load(Ordering::Relaxed), 0);
+        assert_eq!(shared.track_voices[3].load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn sustain_releases_notes_on_the_tracks_that_played_them() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        host.set_instrument(1, dummy());
+        let mut buf = [0.0f32; 64];
+        shared.send(Command::Sustain(true));
+        note_on(&shared, 60);
+        shared.send(Command::NoteOff { note: 60 });
+        shared.send(Command::SelectTrack(1));
+        host.process(&mut buf, 1);
+        assert_eq!(
+            shared.track_voices[0].load(Ordering::Relaxed),
+            1,
+            "held by pedal"
+        );
+        shared.send(Command::Sustain(false));
+        host.process(&mut buf, 1);
+        assert_eq!(shared.track_voices[0].load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn volume_and_mute_glide_without_jumps() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        note_on(&shared, 60);
+        shared.send(Command::SetTrackVolume {
+            track: 0,
+            gain: 0.5,
+        });
+        let mut buf = vec![0.0f32; 4_800];
+        host.process(&mut buf, 1);
+        // Glides down from 0.5 (gain 1) to 0.25 (gain 0.5) in small steps.
+        let biggest_step = buf
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(biggest_step < 0.01, "step {biggest_step}");
+        assert!((buf[4_799] - 0.25).abs() < 1e-4, "{}", buf[4_799]);
+        shared.track_peaks[0].set(0.0);
+        shared.send(Command::SetTrackMute {
+            track: 0,
+            muted: true,
+        });
+        host.process(&mut buf, 1);
+        assert!(buf[4_799].abs() < 1e-4, "muted");
+        assert!(
+            shared.track_peaks[0].get() <= 0.25,
+            "meter shows the track's level"
+        );
+        shared.send(Command::SetTrackMute {
+            track: 0,
+            muted: false,
+        });
+        host.process(&mut buf, 1);
+        assert!(
+            (buf[4_799] - 0.25).abs() < 1e-4,
+            "unmuted back to its volume"
+        );
+    }
+
+    #[test]
+    fn panic_and_all_notes_off_reach_every_track() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        host.set_instrument(5, dummy());
+        let mut buf = [0.0f32; 64];
+        note_on(&shared, 60);
+        shared.send(Command::SelectTrack(5));
+        note_on(&shared, 62);
+        shared.send(Command::AllNotesOff);
+        host.process(&mut buf, 1);
+        assert_eq!(shared.active_voices.load(Ordering::Relaxed), 0);
+        note_on(&shared, 62);
+        shared.send(Command::Panic);
+        host.process(&mut buf, 1);
+        assert_eq!(shared.active_voices.load(Ordering::Relaxed), 0);
+        // Out-of-range tracks are ignored, not a crash.
+        shared.send(Command::SelectTrack(99));
+        shared.send(Command::SetParam {
+            track: 99,
+            id: 0,
+            value: 1.0,
+        });
+        shared.send(Command::SetInstrument {
+            track: 99,
+            instrument: dummy(),
+        });
+        host.process(&mut buf, 1);
+        assert!(
+            matches!(shared.garbage.pop(), Some(Garbage::Instrument(_))),
+            "an instrument sent to a missing track is handed back, not freed here"
+        );
     }
 
     #[test]

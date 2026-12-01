@@ -96,6 +96,13 @@ The bar at the top: **Play/Stop** (or the space bar; play always starts from bar
 (drag the number, or click **Tap** in time), beats per bar, and the **Metronome** (accent on
 beat 1). The lights show the current beat.
 
+## Tracks
+
+Each track column has its own instrument. Click a track's name to select it: the computer
+keyboard and MIDI keyboard play the selected track, and its instrument and knobs show below.
+Drag the dB value to set the track's volume (double-click for 0 dB), **M** mutes it, **✕**
+removes it, and **+ Track** adds one (up to 16). **Panic** silences every track.
+
 ## Presets
 
 Save sounds with **Save preset…** in the app. They're JSON files in your user data folder
