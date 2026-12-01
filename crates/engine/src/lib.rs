@@ -3,12 +3,15 @@
 //! knowing about specific ones. Transport, clips and the mixer come later.
 
 pub mod host;
+pub mod input;
 pub mod instrument;
 pub mod params;
 pub mod preset_file;
 pub mod tone;
+pub mod wav;
 
-pub use host::{Command, Host, HostShared};
+pub use host::{Command, Garbage, Host, HostShared};
+pub use input::InputSource;
 pub use instrument::{Curve, Instrument, ParamDef, Preset, Unit, apply_preset, param_index};
 pub use params::AtomicF32;
 pub use preset_file::PresetFile;

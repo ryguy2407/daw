@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crossbeam_queue::ArrayQueue;
 
-use crate::Instrument;
+use crate::input::InputSource;
+use crate::{AtomicF32, Instrument};
 
 /// A message to the audio thread.
 pub enum Command {
@@ -33,6 +34,15 @@ pub enum Command {
     /// Replace the instrument. The old one is sent back on the garbage queue so it's
     /// freed on a non-audio thread.
     SetInstrument(Box<dyn Instrument>),
+    /// Replace the audio input (None = no input). The old one comes back as garbage.
+    SetInput(Option<InputSource>),
+}
+
+/// Things the audio thread is done with, sent back to be freed elsewhere (freeing
+/// memory on the audio thread isn't allowed).
+pub enum Garbage {
+    Instrument(Box<dyn Instrument>),
+    Input(InputSource),
 }
 
 /// Shared state between the host and the rest of the app.
@@ -41,8 +51,12 @@ pub enum Command {
 /// its memory is allocated once, when it's created.
 pub struct HostShared {
     pub commands: ArrayQueue<Command>,
-    pub garbage: ArrayQueue<Box<dyn Instrument>>,
+    pub garbage: ArrayQueue<Garbage>,
     pub active_voices: AtomicU32,
+    /// Loudest input sample since the UI last read it (the UI resets it to 0).
+    pub input_peak: AtomicF32,
+    /// Count of live-input hiccups (ran dry / skipped ahead).
+    pub input_glitches: AtomicU32,
 }
 
 impl HostShared {
@@ -51,6 +65,8 @@ impl HostShared {
             commands: ArrayQueue::new(1024),
             garbage: ArrayQueue::new(8),
             active_voices: AtomicU32::new(0),
+            input_peak: AtomicF32::new(0.0),
+            input_glitches: AtomicU32::new(0),
         })
     }
 
@@ -60,7 +76,7 @@ impl HostShared {
         let _ = self.commands.push(cmd);
     }
 
-    /// Free instruments the audio thread has finished with. Call regularly from the UI.
+    /// Free things the audio thread has finished with. Call regularly from the UI.
     pub fn collect_garbage(&self) {
         while self.garbage.pop().is_some() {}
     }
@@ -79,6 +95,10 @@ pub struct Host {
     scratch: Vec<f32>,
     /// Holds one chunk of input audio, padded with silence if the caller ran short.
     in_scratch: Vec<f32>,
+    /// Where live/looped input comes from (render CLI passes input directly instead).
+    input: Option<InputSource>,
+    /// One chunk read from `input`.
+    source_scratch: Vec<f32>,
     sample_rate: f32,
     pedal_down: bool,
     /// Notes released while the pedal was down, waiting for pedal-up.
@@ -96,6 +116,8 @@ impl Host {
             shared,
             scratch: vec![0.0; MAX_BLOCK],
             in_scratch: vec![0.0; MAX_BLOCK],
+            input: None,
+            source_scratch: vec![0.0; MAX_BLOCK],
             sample_rate,
             pedal_down: false,
             sustained: [false; 128],
@@ -110,11 +132,13 @@ impl Host {
             match cmd {
                 Command::SetInstrument(mut new) => {
                     new.set_sample_rate(self.sample_rate);
-                    if let Some(old) = self.instrument.replace(new)
-                        && let Err(old) = self.shared.garbage.push(old)
-                    {
-                        // Garbage queue full: leak it rather than free memory here.
-                        std::mem::forget(old);
+                    if let Some(old) = self.instrument.replace(new) {
+                        self.throw_away(Garbage::Instrument(old));
+                    }
+                }
+                Command::SetInput(new) => {
+                    if let Some(old) = std::mem::replace(&mut self.input, new) {
+                        self.throw_away(Garbage::Input(old));
                     }
                 }
                 cmd => {
@@ -149,16 +173,50 @@ impl Host {
                             self.sustained = [false; 128];
                             inst.reset();
                         }
-                        Command::SetInstrument(_) => unreachable!(),
+                        Command::SetInstrument(_) | Command::SetInput(_) => unreachable!(),
                     }
                 }
             }
         }
     }
 
-    /// Fill an interleaved buffer (`channels` samples per frame). Real-time safe.
+    fn throw_away(&self, item: Garbage) {
+        if let Err(item) = self.shared.garbage.push(item) {
+            // Garbage queue full: leak it rather than free memory here.
+            std::mem::forget(item);
+        }
+    }
+
+    /// Fill an interleaved buffer (`channels` samples per frame), with input from the
+    /// [`InputSource`] if one is set. Real-time safe.
     pub fn process(&mut self, out: &mut [f32], channels: usize) {
-        self.process_with_input(&[], out, channels);
+        self.handle_commands();
+        if self.input.is_none() {
+            self.process_with_input(&[], out, channels);
+            return;
+        }
+        let channels = channels.max(1);
+        // Borrow the scratch buffer out of `self` (swapping in an empty Vec doesn't
+        // allocate) so we can call our own methods while using it.
+        let mut buf = std::mem::take(&mut self.source_scratch);
+        for chunk in out.chunks_mut(MAX_BLOCK * channels) {
+            let frames = chunk.len() / channels;
+            let input = &mut buf[..frames];
+            match self.input.as_mut() {
+                Some(src) => {
+                    if src.fill(input) {
+                        self.shared.input_glitches.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                None => input.fill(0.0),
+            }
+            let peak = input.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            if peak > self.shared.input_peak.get() {
+                self.shared.input_peak.set(peak);
+            }
+            self.process_with_input(input, chunk, channels);
+        }
+        self.source_scratch = buf;
     }
 
     /// Like [`process`](Self::process), also giving the instrument mono input audio, one
@@ -296,5 +354,26 @@ mod tests {
         assert_eq!(shared.garbage.len(), 1);
         shared.collect_garbage();
         assert!(shared.garbage.is_empty());
+    }
+
+    #[test]
+    fn input_source_feeds_the_instrument_and_meter() {
+        let shared = HostShared::new();
+        let mut host = Host::new(Some(Box::new(Dummy { held: 0 })), shared.clone(), 48_000.0);
+        shared.send(Command::SetInput(Some(InputSource::looped(vec![
+            0.1, -0.3,
+        ]))));
+        let mut buf = vec![0.0; 2 * 3000];
+        host.process(&mut buf, 2);
+        for (n, frame) in buf.chunks(2).enumerate() {
+            let want = if n % 2 == 0 { 0.1 } else { -0.3 };
+            assert_eq!(frame, [want, want], "frame {n}");
+        }
+        assert_eq!(shared.input_peak.get(), 0.3);
+        // Removing it: silence, and the old source comes back to be freed.
+        shared.send(Command::SetInput(None));
+        host.process(&mut buf, 2);
+        assert!(buf.iter().all(|&s| s == 0.0));
+        assert!(matches!(shared.garbage.pop(), Some(Garbage::Input(_))));
     }
 }

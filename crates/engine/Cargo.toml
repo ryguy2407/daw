@@ -8,5 +8,7 @@ publish.workspace = true
 [dependencies]
 dsp.workspace = true
 crossbeam-queue.workspace = true
+rtrb.workspace = true
+hound.workspace = true
 serde.workspace = true
 serde_json.workspace = true

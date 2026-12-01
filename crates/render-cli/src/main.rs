@@ -11,7 +11,6 @@
 
 mod analysis;
 mod clicks;
-mod input;
 mod pattern;
 mod song;
 mod voice;
@@ -277,26 +276,28 @@ fn write_test_voice(sample_rate: u32, out: &Path) -> Result<bool, String> {
 
 /// Read a WAV for `--input`: mono, at the render's sample rate.
 fn load_input(path: &Path, sample_rate: u32) -> Result<Vec<f32>, String> {
-    let (samples, file_rate, channels) = read_wav(path)?;
-    let mut mono = input::to_mono(&samples, channels as usize);
-    if file_rate != sample_rate {
+    let input = engine::wav::read_mono(path, sample_rate)?;
+    if input.file_rate != sample_rate {
         eprintln!(
-            "note: converting {} from {file_rate} Hz to {sample_rate} Hz",
-            path.display()
+            "note: converted {} from {} Hz to {sample_rate} Hz",
+            path.display(),
+            input.file_rate
         );
-        mono = input::resample(&mono, file_rate, sample_rate);
     }
+    let mono = input.samples;
     let peak = mono.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     println!(
-        "Input {}: {:.1} s, {channels} ch{}, peak {:.1} dBFS",
+        "Input {}: {:.1} s, {} ch{}, peak {:.1} dBFS",
         path.display(),
         mono.len() as f64 / sample_rate as f64,
-        if channels > 1 { " mixed to mono" } else { "" },
+        input.channels,
+        if input.channels > 1 {
+            " mixed to mono"
+        } else {
+            ""
+        },
         analysis::to_dbfs(peak)
     );
-    if mono.iter().any(|s| !s.is_finite()) {
-        return Err(format!("{} contains NaN/inf samples", path.display()));
-    }
     Ok(mono)
 }
 
@@ -528,7 +529,7 @@ fn slug(name: &str) -> String {
 }
 
 fn check_file(path: &Path, expect_silent_end: bool) -> Result<bool, String> {
-    let (samples, sample_rate, channels) = read_wav(path)?;
+    let (samples, sample_rate, channels) = engine::wav::read(path)?;
     let report = if expect_silent_end {
         Report::analyse_with_tail(&samples, sample_rate * channels as u32)
     } else {
@@ -571,22 +572,4 @@ fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), Strin
         writer.write_sample(s).map_err(err)?;
     }
     writer.finalize().map_err(err)
-}
-
-/// Read any WAV (float or integer) as f32 samples in -1.0..1.0, interleaved.
-fn read_wav(path: &Path) -> Result<(Vec<f32>, u32, u16), String> {
-    let err = |e: hound::Error| format!("{}: {e}", path.display());
-    let mut reader = hound::WavReader::open(path).map_err(err)?;
-    let spec = reader.spec();
-    let samples: Result<Vec<f32>, _> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().collect(),
-        hound::SampleFormat::Int => {
-            let scale = 1.0 / (1i64 << (spec.bits_per_sample - 1)) as f32;
-            reader
-                .samples::<i32>()
-                .map(|s| s.map(|v| v as f32 * scale))
-                .collect()
-        }
-    };
-    Ok((samples.map_err(err)?, spec.sample_rate, spec.channels))
 }

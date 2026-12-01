@@ -1,4 +1,51 @@
-//! Preparing an input WAV (`--input voice.wav`) to feed into an instrument's audio input.
+//! Reading WAV files as audio input (the render CLI's `--input`, the app's "loop a WAV
+//! file" input). Not real-time code: call it off the audio thread.
+
+use std::path::Path;
+
+/// Read any WAV (float or integer) as f32 samples in -1.0..1.0, interleaved.
+/// Returns (samples, sample rate, channels).
+pub fn read(path: &Path) -> Result<(Vec<f32>, u32, u16), String> {
+    let err = |e: hound::Error| format!("{}: {e}", path.display());
+    let mut reader = hound::WavReader::open(path).map_err(err)?;
+    let spec = reader.spec();
+    let samples: Result<Vec<f32>, _> = match spec.sample_format {
+        hound::SampleFormat::Float => reader.samples::<f32>().collect(),
+        hound::SampleFormat::Int => {
+            let scale = 1.0 / (1i64 << (spec.bits_per_sample - 1)) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| v as f32 * scale))
+                .collect()
+        }
+    };
+    Ok((samples.map_err(err)?, spec.sample_rate, spec.channels))
+}
+
+/// A WAV file prepared as mono input at a chosen sample rate.
+pub struct MonoInput {
+    pub samples: Vec<f32>,
+    /// What the file was, for messages.
+    pub file_rate: u32,
+    pub channels: u16,
+}
+
+/// Read a WAV, mix it to mono and convert it to `sample_rate`. Rejects NaN/inf.
+pub fn read_mono(path: &Path, sample_rate: u32) -> Result<MonoInput, String> {
+    let (samples, file_rate, channels) = read(path)?;
+    let mut mono = to_mono(&samples, channels as usize);
+    if file_rate != sample_rate {
+        mono = resample(&mono, file_rate, sample_rate);
+    }
+    if mono.iter().any(|s| !s.is_finite()) {
+        return Err(format!("{} contains NaN/inf samples", path.display()));
+    }
+    Ok(MonoInput {
+        samples: mono,
+        file_rate,
+        channels,
+    })
+}
 
 /// Average interleaved channels down to mono.
 pub fn to_mono(samples: &[f32], channels: usize) -> Vec<f32> {

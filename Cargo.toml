@@ -18,6 +18,9 @@ eframe = "0.37"
 assert_no_alloc = "1.1"
 hound = "3.5"
 crossbeam-queue = "0.3"
+# Real-time ring buffer: one writer thread, one reader thread, never locks or allocates
+# after creation. Carries live mic audio to the audio thread.
+rtrb = "0.3"
 midir = "0.11"
 # Reads/writes standard MIDI files (.mid). No default features: skips the rayon thread pool.
 midly = { version = "0.5", default-features = false, features = ["std"] }
