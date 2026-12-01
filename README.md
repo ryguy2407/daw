@@ -108,6 +108,12 @@ The grid has a column per track and a row per **scene**:
 - **■** under a track stops it; a scene's **▶** launches that whole row; **■ All** stops everything.
 - Launching a clip while stopped starts the song from bar 1. **Stop** (or space) stops all clips.
 
+**Recording:** click a slot, then **● Rec** (or F9) and play. From stopped you get a count-in
+(set with **Count-in**); while playing it starts on the next bar. With length **Free**, press Rec
+again to finish: the clip ends on the next bar line and loops straight away. Pick 1/2/4/8 bars to
+have it stop by itself. Recording into a clip that has notes adds to it (overdub) as it loops.
+Use **Quantize** in the clip panel to tighten the timing.
+
 Try it in WSL without hearing it: `render session --metronome --out renders/session.wav`.
 
 ## Tracks

@@ -51,6 +51,8 @@ pub struct DawApp {
     midi_path: String,
     /// Problem loading a clip.
     clip_message: Option<String>,
+    /// Recordings made so far (for naming them "Take 1", "Take 2"...).
+    takes: u32,
 
     // Computer keyboard
     /// MIDI note of the C that the A key plays.
@@ -81,6 +83,7 @@ impl DawApp {
             selected_clip: None,
             midi_path: String::new(),
             clip_message: None,
+            takes: 0,
             base_note: 60,
             held_keys: HashMap::new(),
             screenshot: Screenshot::from_env(),
@@ -104,6 +107,7 @@ impl DawApp {
     fn open_device(&mut self, dev: &AudioDevice) {
         // Drop the old stream first so two devices aren't both open.
         self.output = None;
+        self.settle_open_recordings();
         let shared = self.shared.clone();
         let (tracks, current) = (&self.tracks, self.tracks[self.current].slot);
         let result = AudioOutput::start(&dev.device, |sr| {
@@ -341,12 +345,15 @@ impl eframe::App for DawApp {
         self.screenshot.update(&ctx);
         // Free any instrument the audio thread has swapped out.
         self.shared.collect_garbage();
+        self.apply_recorded();
         // Redraw a few times a second so the voice count stays current.
         ctx.request_repaint_after(Duration::from_millis(100));
 
         egui::Panel::top("transport").show(ui, |ui| {
             ui.add_space(4.0);
-            self.transport.ui(ui, &self.shared);
+            if self.transport.ui(ui, &self.shared) {
+                self.toggle_record();
+            }
             ui.add_space(2.0);
         });
         egui::CentralPanel::default().show(ui, |ui| {

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, Color32, Sense, Stroke, StrokeKind, vec2};
-use engine::{ClipState, Command, MAX_TRACKS, MidiClip};
+use engine::{ClipState, Command, MAX_TRACKS, MidiClip, RecordEvent, RecordState};
 
 use super::DawApp;
 use crate::track::{self, SCENES};
@@ -22,6 +22,11 @@ const CELL_H: f32 = 22.0;
 const PLAYING: Color32 = Color32::from_rgb(70, 170, 90);
 const PLAYING_DIM: Color32 = Color32::from_rgb(40, 95, 55);
 const CLIP: Color32 = Color32::from_rgb(70, 95, 140);
+const RECORDING: Color32 = Color32::from_rgb(200, 50, 50);
+const RECORDING_DIM: Color32 = Color32::from_rgb(110, 35, 35);
+
+/// Quantize choices in the clip panel: (grid in beats, label).
+const GRID: [(f64, &str); 4] = [(1.0, "1/4"), (0.5, "1/8"), (0.25, "1/16"), (0.125, "1/32")];
 
 /// How a clip slot should look.
 struct Cell<'a> {
@@ -32,6 +37,8 @@ struct Cell<'a> {
     /// 0..1 through the clip, while playing.
     progress: f32,
     selected: bool,
+    /// Being recorded: Some(started) (false = counting in / waiting for the bar).
+    recording: Option<bool>,
 }
 
 /// Draw one clip slot; returns its response (for clicks).
@@ -39,6 +46,8 @@ fn clip_cell(ui: &mut egui::Ui, cell: Cell, flash: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(TRACK_WIDTH, CELL_H), Sense::click());
     let visuals = ui.visuals();
     let fill = match cell.clip {
+        _ if cell.recording == Some(true) => RECORDING,
+        _ if cell.recording == Some(false) && flash => RECORDING_DIM,
         None => visuals.extreme_bg_color,
         Some(_) if cell.playing && cell.pending && flash => PLAYING_DIM,
         Some(_) if cell.playing => PLAYING,
@@ -48,7 +57,13 @@ fn clip_cell(ui: &mut egui::Ui, cell: Cell, flash: bool) -> egui::Response {
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, fill);
     if let Some(clip) = cell.clip {
-        let marker = if cell.playing { "▶" } else { "▷" };
+        let marker = if cell.recording.is_some() {
+            "●"
+        } else if cell.playing {
+            "▶"
+        } else {
+            "▷"
+        };
         painter.text(
             rect.left_center() + vec2(5.0, 0.0),
             egui::Align2::LEFT_CENTER,
@@ -89,6 +104,8 @@ impl DawApp {
         let mut clicked_cell = None;
         let mut stop_track = None;
         let can_remove = self.tracks.len() > 1;
+        let rec = RecordState::unpack(self.shared.record_state.load(Ordering::Relaxed));
+        let per_bar = self.transport.beats_per_bar();
         // Flash pending launches twice a second.
         let flash = (ui.input(|i| i.time) * 4.0) as i64 % 2 == 0;
 
@@ -128,12 +145,16 @@ impl DawApp {
                             for scene in 0..SCENES {
                                 let clip = t.clips[scene].as_ref();
                                 let playing = state.playing == Some(scene);
+                                let length = clip.map_or(1.0, |c| c.shown_length(per_bar));
                                 let cell = Cell {
                                     clip,
                                     playing,
                                     pending: state.pending == Some(Some(scene)),
-                                    progress: clip.map_or(0.0, |c| (position / c.length) as f32),
+                                    progress: (position / length) as f32,
                                     selected: self.selected_clip == Some((t.slot, scene)),
+                                    recording: rec
+                                        .filter(|r| r.track == t.slot && r.slot == scene)
+                                        .map(|r| r.started),
                                 };
                                 if clip_cell(ui, cell, flash).clicked() {
                                     clicked_cell = Some((i, scene));
@@ -264,6 +285,115 @@ impl DawApp {
         });
     }
 
+    /// Record pressed (button or F9): finish the recording in progress, or start one in
+    /// the selected slot: a new clip if it's empty, an overdub if it has one.
+    pub(super) fn toggle_record(&mut self) {
+        if RecordState::unpack(self.shared.record_state.load(Ordering::Relaxed)).is_some() {
+            self.shared.send(Command::StopRecording);
+            return;
+        }
+        // The selected slot, or else the first empty slot on the current track.
+        let target = self.selected_slot().or_else(|| {
+            let t = &self.tracks[self.current];
+            t.clips
+                .iter()
+                .position(Option::is_none)
+                .map(|s| (self.current, s))
+        });
+        let Some((i, scene)) = target else {
+            self.clip_message =
+                Some("No empty slot on this track: pick one to record into.".into());
+            return;
+        };
+        // Live notes go to the selected track, so that's the one that must record.
+        if i != self.current {
+            self.select_track(i);
+        }
+        let slot = self.tracks[i].slot;
+        self.selected_clip = Some((slot, scene));
+        self.clip_message = None;
+        let per_bar = self.transport.beats_per_bar();
+        let bars = self.transport.rec_bars;
+        let (buffer, overdub) = match &self.tracks[i].clips[scene] {
+            Some(clip) => (clip.for_overdub(), true),
+            None => {
+                self.takes += 1;
+                let name = format!("Take {}", self.takes);
+                // The UI's copy: the same empty clip, at the same length the engine
+                // will use. (A fresh buffer for the engine: cloning wouldn't keep the
+                // reserved room.)
+                let mut copy = MidiClip::for_recording(name.clone());
+                if let Some(b) = bars {
+                    copy.length = (b * per_bar) as f64;
+                }
+                self.tracks[i].clips[scene] = Some(copy);
+                (MidiClip::for_recording(name), false)
+            }
+        };
+        self.shared.send(Command::Record {
+            track: slot,
+            slot: scene,
+            clip: Box::new(buffer),
+            overdub,
+            bars,
+        });
+    }
+
+    /// Copy what the recorder did into the UI's clips.
+    pub(super) fn apply_recorded(&mut self) {
+        while let Some(ev) = self.shared.recorded.pop() {
+            let (track, scene) = match ev {
+                RecordEvent::Note { track, slot, .. } | RecordEvent::Ended { track, slot, .. } => {
+                    (track, slot)
+                }
+            };
+            let Some(t) = self.tracks.iter_mut().find(|t| t.slot == track) else {
+                continue;
+            };
+            if scene >= SCENES {
+                continue;
+            }
+            match ev {
+                RecordEvent::Note { note, .. } => {
+                    if let Some(clip) = t.clips[scene].as_mut() {
+                        clip.add_note(note);
+                    }
+                }
+                // Cancelled before it began: the slot is empty again.
+                RecordEvent::Ended { length: None, .. } => t.clips[scene] = None,
+                RecordEvent::Ended {
+                    length: Some(length),
+                    ..
+                } => {
+                    if let Some(clip) = t.clips[scene].as_mut() {
+                        clip.length = length;
+                        clip.tidy(); // same tidying the engine did
+                    }
+                }
+            }
+        }
+    }
+
+    /// The audio output is restarting (new engine, no recorder): give any clip that
+    /// was mid-recording a proper length, or drop it if it's empty.
+    pub(super) fn settle_open_recordings(&mut self) {
+        let per_bar = self.transport.beats_per_bar();
+        for t in &mut self.tracks {
+            for clip in &mut t.clips {
+                if let Some(c) = clip
+                    && c.is_open()
+                {
+                    if c.notes().is_empty() {
+                        *clip = None;
+                    } else {
+                        c.length = c.shown_length(per_bar);
+                        c.tidy();
+                    }
+                }
+            }
+        }
+    }
+
     /// Index into `tracks` and scene of the selected clip slot, if it still exists.
     fn selected_slot(&self) -> Option<(usize, usize)> {
         let (slot, scene) = self.selected_clip?;
@@ -344,8 +474,24 @@ impl DawApp {
                     }
                     ui.weak("or drop a .mid file on the window");
                 }
+                Some(clip) if clip.is_open() => {
+                    ui.colored_label(
+                        RECORDING,
+                        format!("● Recording “{}”: {} notes", clip.name, clip.notes().len()),
+                    );
+                }
                 Some(clip) => {
                     ui.label(format!("“{}”, {} notes", clip.name, clip.notes().len()));
+                    ui.menu_button("Quantize ▾", |ui| {
+                        ui.weak("Snap note starts to:");
+                        for (grid, name) in GRID {
+                            if ui.button(name).clicked() {
+                                let snapped = clip.quantized(grid);
+                                self.tracks[i].set_clip(scene, Some(snapped), &self.shared);
+                                ui.close();
+                            }
+                        }
+                    });
                     let bar = self.transport.beats_per_bar().max(1) as f64;
                     let mut bars = (clip.length / bar).round().max(1.0) as u32;
                     let resp = ui.add(
@@ -383,10 +529,19 @@ fn note_preview(ui: &mut egui::Ui, clip: &MidiClip, beats_per_bar: u32, playhead
     let (rect, _) = ui.allocate_exact_size(vec2(width, 80.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
-    let x = |beat: f64| rect.left() + (beat / clip.length) as f32 * rect.width();
+    // While recording with no length yet, show what's there so far plus a bar.
+    let length = match playhead {
+        Some(p) if clip.is_open() => {
+            let bar = beats_per_bar.max(1) as f64;
+            clip.shown_length(beats_per_bar)
+                .max(((p / bar).floor() + 1.0) * bar)
+        }
+        _ => clip.shown_length(beats_per_bar),
+    };
+    let x = |beat: f64| rect.left() + (beat / length) as f32 * rect.width();
     // Bar lines.
     let mut beat = 0.0;
-    while beat < clip.length {
+    while beat < length {
         let colour = ui.visuals().widgets.noninteractive.bg_stroke.color;
         painter.vline(x(beat), rect.y_range(), Stroke::new(1.0, colour));
         beat += beats_per_bar.max(1) as f64;

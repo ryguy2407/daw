@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use engine::transport::{DEFAULT_BPM, MAX_BPM, MIN_BPM};
-use engine::{Command, HostShared, Quantize};
+use engine::{Command, HostShared, Quantize, RecordState};
 
 /// Taps further apart than this start a new tap-tempo count.
 const TAP_RESET: Duration = Duration::from_secs(2);
@@ -23,11 +23,25 @@ const QUANTIZE: [(Quantize, &str); 5] = [
     (Quantize::Bars(4), "4 bars"),
 ];
 
+/// Recording length choices (None = until Record is pressed again).
+const REC_LENGTHS: [(Option<u32>, &str); 5] = [
+    (None, "Free"),
+    (Some(1), "1 bar"),
+    (Some(2), "2 bars"),
+    (Some(4), "4 bars"),
+    (Some(8), "8 bars"),
+];
+
+const RECORDING: egui::Color32 = egui::Color32::from_rgb(200, 50, 50);
+
 pub struct TransportPanel {
     bpm: f64,
     beats_per_bar: u32,
     metronome: bool,
     quantize: Quantize,
+    /// Length for new recordings (None = free).
+    pub rec_bars: Option<u32>,
+    count_in: u32,
     taps: Vec<Instant>,
 }
 
@@ -38,6 +52,8 @@ impl TransportPanel {
             beats_per_bar: 4,
             metronome: true,
             quantize: Quantize::Bars(1),
+            rec_bars: None,
+            count_in: 1,
             taps: Vec::new(),
         }
     }
@@ -49,6 +65,7 @@ impl TransportPanel {
         shared.send(Command::SetBeatsPerBar(self.beats_per_bar));
         shared.send(Command::SetMetronome(self.metronome));
         shared.send(Command::SetLaunchQuantize(self.quantize));
+        shared.send(Command::SetCountIn(self.count_in));
     }
 
     pub fn beats_per_bar(&self) -> u32 {
@@ -81,15 +98,20 @@ impl TransportPanel {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, shared: &HostShared) {
-        // Space bar = play/stop (unless typing in a text box).
+    /// Draws the bar. Returns true if Record was pressed (the app decides which slot
+    /// to record into).
+    pub fn ui(&mut self, ui: &mut egui::Ui, shared: &HostShared) -> bool {
+        // Space bar = play/stop, F9 = record (unless typing in a text box).
         let typing = ui.ctx().memory(|m| m.focused().is_some());
         if !typing && ui.input(|i| i.key_pressed(egui::Key::Space)) {
             Self::toggle_play(shared);
         }
+        let mut record = !typing && ui.input(|i| i.key_pressed(egui::Key::F9));
 
         let playing = shared.playing.load(Ordering::Relaxed);
         let beat = shared.beat.get();
+        let rec_state = RecordState::unpack(shared.record_state.load(Ordering::Relaxed));
+        let flash = (ui.input(|i| i.time) * 4.0) as i64 % 2 == 0;
         ui.horizontal(|ui| {
             let label = if playing { "■ Stop" } else { "▶ Play" };
             if ui
@@ -98,6 +120,58 @@ impl TransportPanel {
                 .clicked()
             {
                 Self::toggle_play(shared);
+            }
+            // Record: red while recording, flashing while counting in.
+            let lit = rec_state.is_some_and(|r| r.started || flash);
+            let rec = egui::Button::new(egui::RichText::new("● Rec").color(if lit {
+                egui::Color32::WHITE
+            } else {
+                RECORDING
+            }))
+            .fill(if lit {
+                RECORDING
+            } else {
+                ui.visuals().widgets.inactive.weak_bg_fill
+            });
+            if ui
+                .add(rec)
+                .on_hover_text(
+                    "Record MIDI into the selected clip slot (F9). Into a clip that already \
+                     has notes, it adds to them (overdub). Press again to finish.",
+                )
+                .clicked()
+            {
+                record = true;
+            }
+            let current = REC_LENGTHS
+                .iter()
+                .find(|(b, _)| *b == self.rec_bars)
+                .map_or("?", |(_, name)| name);
+            egui::ComboBox::from_id_salt("rec_length")
+                .selected_text(current)
+                .width(60.0)
+                .show_ui(ui, |ui| {
+                    for (bars, name) in REC_LENGTHS {
+                        ui.selectable_value(&mut self.rec_bars, bars, name);
+                    }
+                })
+                .response
+                .on_hover_text("Length of new recordings (Free = until you press Rec again)");
+            let before = self.count_in;
+            egui::ComboBox::from_id_salt("count_in")
+                .selected_text(match self.count_in {
+                    0 => "No count-in".to_string(),
+                    n => format!("Count-in {n}"),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.count_in, 0, "No count-in");
+                    ui.selectable_value(&mut self.count_in, 1, "Count-in 1 bar");
+                    ui.selectable_value(&mut self.count_in, 2, "Count-in 2 bars");
+                })
+                .response
+                .on_hover_text("Bars of metronome before recording starts from stopped");
+            if self.count_in != before {
+                shared.send(Command::SetCountIn(self.count_in));
             }
 
             ui.separator();
@@ -149,11 +223,16 @@ impl TransportPanel {
                 .on_hover_text("When a launched clip or scene starts");
 
             ui.separator();
-            // Bars and beats count from 1, like every DAW.
-            let whole = beat.floor() as u64;
-            let per_bar = self.beats_per_bar.max(1) as u64;
-            let (bar, in_bar) = (whole / per_bar + 1, whole % per_bar);
-            ui.monospace(format!("{bar:>3}.{}", in_bar + 1));
+            // Bars and beats count from 1, like every DAW. Before bar 1 (negative
+            // beats) we're counting in.
+            let whole = beat.floor() as i64;
+            let per_bar = self.beats_per_bar.max(1) as i64;
+            let (bar, in_bar) = (whole.div_euclid(per_bar) + 1, whole.rem_euclid(per_bar));
+            if playing && beat < 0.0 {
+                ui.colored_label(RECORDING, format!("Count-in {}", in_bar + 1));
+            } else {
+                ui.monospace(format!("{bar:>3}.{}", in_bar + 1));
+            }
             // One light per beat; the current one lit while playing (the first of the
             // bar in a different colour, like the metronome's accent).
             for i in 0..per_bar.min(16) {
@@ -168,8 +247,9 @@ impl TransportPanel {
                 ui.painter().circle_filled(rect.center(), 5.0, colour);
             }
         });
-        if playing {
+        if playing || rec_state.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(16));
         }
+        record
     }
 }

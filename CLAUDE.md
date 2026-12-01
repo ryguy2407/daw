@@ -66,7 +66,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (milestone 5 in progress: Session View)
 Milestone 5 plan: (1) transport + metronome ✅ (2) multiple tracks, each with its own instrument ✅
 (3) MIDI clips + clip grid, quantised launch (next bar), scenes ✅ (4) record MIDI into clips (count-in,
-overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchpad / APC Mini).
+overdub) ✅ (5) audio clips (record input into slots) (6) grid controllers (Launchpad / APC Mini).
 
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
   at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
@@ -99,6 +99,15 @@ overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchp
   them; `ClipState` packed into `HostShared.clip_states`, `clip_positions`). Host renders each track's
   instrument in pieces split at its events. Commands `SetClip/LaunchClip/StopClip/LaunchScene/StopAllClips/
   SetLaunchQuantize/ClearTrack`; launching while stopped starts the transport; Stop stops all clips;
+  `record` (MIDI recording on the audio thread: UI sends `Command::Record{track, slot, clip, overdub, bars}`
+  with a clip from `MidiClip::for_recording` / `for_overdub` (room for `RECORD_CAPACITY` notes, so
+  `push_recorded` never allocates; open length = `OPEN_LENGTH`); the clip sits in its slot and plays while
+  recording, so it loops on with no gap. `Recorder` captures live notes on the recording track (selected track)
+  at block-start beat; starts after `SetCountIn` bars (transport `play_from(-n bars)`, negative beats) or at
+  the next launch boundary; fixed `bars` or `StopRecording` (ends on the next bar line; overdub ends at once);
+  transport Stop finishes (or cancels during count-in → slot emptied). Notes + `Ended{length}` go to the UI on
+  `HostShared.recorded` so its copy matches (`clip.tidy()` both sides, in-place, no alloc);
+  `record_state` atomic). `MidiClip::quantized(grid)` snaps starts.
   `transport::Transport` (tempo, beats/bar, play from top/stop; counts whole samples
   since the last tempo change and announces beats strictly in order via `advance(frames, on_beat(offset, n))`,
   so beats are sample-accurate and never drift/skip/double) + `Metronome`, owned by the Host (runs even with no
@@ -134,7 +143,10 @@ overdub) (5) audio clips (record input into slots) (6) grid controllers (Launchp
   module `ui/session.rs` (clip grid: track columns of painted clip cells (green = playing + progress, flashing =
   pending), ■ stop per track, scene ▶ column + ■ All; clip panel: add example / load or drop .mid into the
   selected slot, length in bars, delete, piano-roll preview with playhead), `transport.rs` also has the launch
-  quantise picker, `screenshot.rs`
+  quantise picker,
+  ● Rec (F9) + record length (Free/1/2/4/8 bars) + count-in, shows "Count-in n" during it; the grid shows the
+  recording slot red (flashing while waiting); clip panel has Quantize (1/4..1/32);
+  `toggle_record` picks the selected slot (or the track's first empty), `apply_recorded` mirrors engine notes, `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
