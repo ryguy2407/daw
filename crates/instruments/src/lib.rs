@@ -5,6 +5,8 @@
 
 use engine::{Instrument, Preset};
 
+mod common;
+mod fm;
 mod subtractive;
 
 /// Everything the app and render CLI need to know to offer an instrument.
@@ -21,7 +23,7 @@ pub struct InstrumentInfo {
 }
 
 /// The registry: every built-in instrument.
-pub static INSTRUMENTS: &[InstrumentInfo] = &[subtractive::INFO];
+pub static INSTRUMENTS: &[InstrumentInfo] = &[subtractive::INFO, fm::INFO];
 
 pub fn find(id: &str) -> Option<&'static InstrumentInfo> {
     INSTRUMENTS.iter().find(|i| i.id == id)

@@ -5,6 +5,7 @@ use dsp::{Adsr, BlepOsc, Smoother, Svf, Waveform, midi_to_hz};
 use engine::{Curve, Instrument, ParamDef, Preset, Unit};
 
 use crate::InstrumentInfo;
+use crate::common::{VoiceState, db_to_gain, p, pick_voice};
 
 pub const INFO: InstrumentInfo = InstrumentInfo {
     id: "subtractive",
@@ -33,26 +34,6 @@ const DECAY: usize = 7;
 const SUSTAIN: usize = 8;
 const RELEASE: usize = 9;
 const VOLUME: usize = 10;
-
-const fn p(
-    key: &'static str,
-    name: &'static str,
-    min: f32,
-    max: f32,
-    default: f32,
-    unit: Unit,
-    curve: Curve,
-) -> ParamDef {
-    ParamDef {
-        key,
-        name,
-        min,
-        max,
-        default,
-        unit,
-        curve,
-    }
-}
 
 static PARAMS: &[ParamDef] = &[
     p(
@@ -297,27 +278,17 @@ impl Subtractive {
         }
     }
 
-    /// Pick a voice for a new note: the same note if it's already sounding, else a
-    /// free voice, else the quietest releasing voice, else the oldest one.
     fn pick_voice(&self, note: u8) -> usize {
-        let v = &self.voices;
-        let idx = |f: &dyn Fn(&Voice) -> bool| v.iter().position(f);
-        idx(&|x| x.amp.is_active() && x.note == note)
-            .or_else(|| idx(&|x| !x.amp.is_active()))
-            .or_else(|| {
-                (0..v.len())
-                    .filter(|&i| v[i].amp.stage() == dsp::adsr::Stage::Release)
-                    .min_by(|&a, &b| v[a].amp.level().total_cmp(&v[b].amp.level()))
-            })
-            .unwrap_or_else(|| (0..v.len()).min_by_key(|&i| v[i].age).unwrap_or(0))
-    }
-}
-
-fn db_to_gain(db: f32) -> f32 {
-    if db <= -60.0 {
-        0.0
-    } else {
-        10f32.powf(db / 20.0)
+        pick_voice(note, MAX_VOICES, |i| {
+            let v = &self.voices[i];
+            VoiceState {
+                note: v.note,
+                active: v.amp.is_active(),
+                releasing: v.amp.stage() == dsp::adsr::Stage::Release,
+                level: v.amp.level(),
+                age: v.age,
+            }
+        })
     }
 }
 

@@ -63,9 +63,12 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 3 done)
-- `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (linear attack, exp decay/release timed to -60 dB,
-  every stage starts from the current level), `Svf` (Cytomic TPT low-pass), `Smoother`, `midi_to_hz`.
+### Current state (milestone 4 in progress: FM synth done, vocoder next)
+- `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
+  at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
+  `Svf` (Cytomic TPT `lowpass` + unity-peak `bandpass`), `Smoother` (exp, `set_time`), `Glide` (linear,
+  arrives exactly on time: portamento), `FmOperator` (phase-mod sine + averaged feedback), `Noise` (xorshift
+  white), `DcBlocker` (10 Hz one-pole HP; FM at integer ratios makes DC), `midi_to_hz`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`),
   `Preset` (key→value pairs, unspecified = default), `apply_preset`; `ParamDef::{to_normalized,from_normalized,format}`;
   `host::Host` (audio-thread side: owns `Box<dyn Instrument>`, drains `Command`s from `HostShared.commands`
@@ -75,6 +78,11 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 - `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
   New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
   2 detuned osc → SVF with filter env → amp ADSR; voice steal = retrigger in place (phase/filter/level continuous).
+  `fm` ("FM Western"): 2-op FM (ratio, index + index env whose attack follows amp attack so stolen voices
+  don't click, mod feedback), octave, pitch-bend env, glide, shared LFO → delayed vibrato + tremolo, breath
+  (noise → band-pass at pitch), DC blocker on the mix. Presets: Whistle, Baritone Twang, Tremolo Twang,
+  Mission Bell, Desert Harmonica. `common.rs`: `p()` ParamDef shorthand, `db_to_gain`, `pick_voice`
+  (same note → free → quietest releasing → oldest), shared by all instruments.
   Factory presets live in code; user presets are JSON files (see app `presets.rs`).
 - `app` (binary `daw`): `audio.rs` wraps cpal (`AudioOutput::start(device, make_host)`); lists devices with the host
   default always first (ALSA in WSL omits it); stream errors split into fatal vs glitch counters. `midi.rs` (midir;

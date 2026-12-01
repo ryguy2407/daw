@@ -4,7 +4,9 @@
 /// time, falls to the *sustain* level over the *decay* time and stays there while
 /// the key is held. On note-off it fades to silence over the *release* time.
 ///
-/// Attack is a straight line (it sounds natural for rising level). Decay and release
+/// Attack follows an S-curve ("smoothstep"): it eases in and eases out, reaching full
+/// level exactly at the attack time. A straight-line attack stops rising abruptly at
+/// the top, and with short attacks that corner is an audible tick. Decay and release
 /// are exponential curves, like real acoustic decays; their times are how long it
 /// takes to drop by 60 dB (to 1/1000), i.e. to effectively silent.
 ///
@@ -14,6 +16,9 @@
 pub struct Adsr {
     stage: Stage,
     level: f32,
+    /// Attack progress 0..1, and the level the attack started from.
+    attack_pos: f32,
+    attack_from: f32,
     sample_rate: f32,
     attack_step: f32,
     decay_coeff: f32,
@@ -38,6 +43,8 @@ impl Adsr {
         let mut env = Self {
             stage: Stage::Idle,
             level: 0.0,
+            attack_pos: 0.0,
+            attack_from: 0.0,
             sample_rate,
             attack_step: 0.0,
             decay_coeff: 0.0,
@@ -65,6 +72,8 @@ impl Adsr {
 
     pub fn note_on(&mut self) {
         self.stage = Stage::Attack;
+        self.attack_pos = 0.0;
+        self.attack_from = self.level;
     }
 
     pub fn note_off(&mut self) {
@@ -95,8 +104,11 @@ impl Adsr {
         match self.stage {
             Stage::Idle => {}
             Stage::Attack => {
-                self.level += self.attack_step;
-                if self.level >= 1.0 {
+                self.attack_pos += self.attack_step;
+                let t = self.attack_pos.min(1.0);
+                let curve = t * t * (3.0 - 2.0 * t); // smoothstep: 0 -> 1, flat at both ends
+                self.level = self.attack_from + (1.0 - self.attack_from) * curve;
+                if self.attack_pos >= 1.0 {
                     self.level = 1.0;
                     self.stage = Stage::Decay;
                 }
@@ -149,6 +161,23 @@ mod tests {
         assert!(env.level() > 0.99 && env.level() <= 1.0, "{}", env.level());
     }
 
+    /// The attack must not stop rising abruptly: the last steps before the peak are
+    /// tiny, which is what removes the tick at the end of short attacks.
+    #[test]
+    fn attack_eases_into_the_peak() {
+        let mut env = Adsr::new(SR);
+        env.set(10.0, 1000.0, 1.0, 100.0);
+        env.note_on();
+        let levels: Vec<f32> = (0..ms(10.0)).map(|_| env.tick()).collect();
+        let n = levels.len();
+        let mid_step = levels[n / 2] - levels[n / 2 - 1];
+        let last_step = levels[n - 1] - levels[n - 2];
+        assert!(
+            last_step < mid_step / 50.0,
+            "mid {mid_step}, last {last_step}"
+        );
+    }
+
     #[test]
     fn decays_to_sustain_and_releases_to_idle() {
         let mut env = Adsr::new(SR);
@@ -172,13 +201,14 @@ mod tests {
         assert_eq!(env.stage(), Stage::Idle);
     }
 
-    /// No step between samples may be bigger than a fast attack's step: that's what
+    /// No step between samples may be bigger than a fast attack's steepest step (the
+    /// S-curve is 1.5x steeper than a straight line at its middle): that's what
     /// guarantees no clicks, including retriggering mid-release.
     #[test]
     fn continuous_through_retrigger_and_release() {
         let mut env = Adsr::new(SR);
         env.set(2.0, 30.0, 0.6, 20.0);
-        let max_step = 1.0 / ms(2.0) as f32 + 1e-6;
+        let max_step = 1.5 / ms(2.0) as f32 + 1e-6;
         let mut prev = 0.0;
         let mut check = |env: &mut Adsr, n: usize| {
             for _ in 0..n {

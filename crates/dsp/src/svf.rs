@@ -28,6 +28,26 @@ impl Svf {
     /// Process one sample. `resonance` is 0.0 (none) ..= 1.0 (near self-oscillation).
     #[inline]
     pub fn lowpass(&mut self, input: f32, cutoff: f32, resonance: f32, sample_rate: f32) -> f32 {
+        self.step(input, cutoff, resonance, sample_rate).0
+    }
+
+    /// Band-pass: keeps a band of frequencies around `cutoff` and removes the rest
+    /// (higher resonance = narrower band). Peak gain is 1 (0 dB) at the centre.
+    #[inline]
+    pub fn bandpass(&mut self, input: f32, center: f32, resonance: f32, sample_rate: f32) -> f32 {
+        let (_, band, k) = self.step(input, center, resonance, sample_rate);
+        band * k
+    }
+
+    /// One filter step; returns (low-pass, band-pass, damping k).
+    #[inline]
+    fn step(
+        &mut self,
+        input: f32,
+        cutoff: f32,
+        resonance: f32,
+        sample_rate: f32,
+    ) -> (f32, f32, f32) {
         let fc = cutoff.clamp(10.0, sample_rate * 0.45);
         let g = (PI * fc / sample_rate).tan();
         let k = 2.0 - 1.95 * resonance.clamp(0.0, 1.0); // damping; lower = more resonance
@@ -40,7 +60,7 @@ impl Svf {
         let v2 = self.ic2eq + a2 * self.ic1eq + a3 * v3;
         self.ic1eq = 2.0 * v1 - self.ic1eq;
         self.ic2eq = 2.0 * v2 - self.ic2eq;
-        v2
+        (v2, v1, k)
     }
 }
 
@@ -62,6 +82,23 @@ mod tests {
             }
         }
         20.0 * peak.log10()
+    }
+
+    #[test]
+    fn bandpass_peaks_at_centre() {
+        let sr = 48_000.0;
+        let gain = |freq: f32| {
+            let (mut osc, mut f, mut peak) = (SineOsc::new(sr), Svf::new(), 0.0f32);
+            for i in 0..48_000 {
+                let y = f.bandpass(osc.tick(freq), 1000.0, 0.5, sr);
+                if i > 24_000 {
+                    peak = peak.max(y.abs());
+                }
+            }
+            20.0 * peak.log10()
+        };
+        assert!(gain(1000.0).abs() < 0.5, "centre {}", gain(1000.0));
+        assert!(gain(250.0) < -9.0 && gain(4000.0) < -9.0);
     }
 
     #[test]

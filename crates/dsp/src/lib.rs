@@ -4,12 +4,20 @@
 
 pub mod adsr;
 pub mod blep;
+pub mod dc;
+pub mod fm;
+pub mod glide;
+pub mod noise;
 pub mod osc;
 pub mod smooth;
 pub mod svf;
 
 pub use adsr::Adsr;
 pub use blep::{BlepOsc, Waveform};
+pub use dc::DcBlocker;
+pub use fm::FmOperator;
+pub use glide::Glide;
+pub use noise::Noise;
 pub use osc::SineOsc;
 pub use smooth::Smoother;
 pub use svf::Svf;

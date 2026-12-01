@@ -24,6 +24,12 @@ impl Smoother {
         s
     }
 
+    /// Change the glide time (e.g. a "Glide" knob).
+    pub fn set_time(&mut self, time_ms: f32, sample_rate: f32) {
+        self.time_ms = time_ms;
+        self.set_sample_rate(sample_rate);
+    }
+
     pub fn set_sample_rate(&mut self, sr: f32) {
         let samples = (self.time_ms * 0.001 * sr).max(1.0);
         self.coeff = 1.0 - (-1.0 / samples).exp();
