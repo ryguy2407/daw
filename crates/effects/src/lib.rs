@@ -6,8 +6,11 @@
 use engine::{Effect, ParamDef, Preset};
 
 mod bitcrush;
+mod delay;
 mod distortion;
 mod filter;
+mod reverb;
+mod sync;
 
 /// Everything the app and render CLI need to know to offer an effect.
 pub struct EffectInfo {
@@ -24,7 +27,13 @@ pub struct EffectInfo {
 }
 
 /// The registry: every built-in effect.
-pub static EFFECTS: &[EffectInfo] = &[filter::INFO, distortion::INFO, bitcrush::INFO];
+pub static EFFECTS: &[EffectInfo] = &[
+    filter::INFO,
+    distortion::INFO,
+    bitcrush::INFO,
+    delay::INFO,
+    reverb::INFO,
+];
 
 pub fn find(id: &str) -> Option<&'static EffectInfo> {
     EFFECTS.iter().find(|e| e.id == id)
@@ -98,18 +107,24 @@ mod tests {
                         );
                     }
                 }
-                let mut quiet = 0.0f32;
-                for _ in 0..200 {
+                // Echoes and reverb tails take a while: within 40 s of silence there
+                // must be a whole second (longer than any preset's echo spacing) of
+                // (near) silence.
+                let mut quiet_blocks = 0;
+                let mut seconds = 0.0;
+                while quiet_blocks < 100 {
                     let (mut l, mut r) = ([0.0f32; 480], [0.0f32; 480]);
                     fx.process(&mut l, &mut r);
-                    quiet = l.iter().chain(&r).fold(0.0, |m, s| m.max(s.abs()));
+                    let peak = l.iter().chain(&r).fold(0.0f32, |m, s| m.max(s.abs()));
+                    quiet_blocks = if peak < 1e-4 { quiet_blocks + 1 } else { 0 };
+                    seconds += 0.01;
+                    assert!(
+                        seconds < 40.0,
+                        "{}/{}: still sounding",
+                        info.id,
+                        preset.name
+                    );
                 }
-                assert!(
-                    quiet < 1e-4,
-                    "{}/{}: silence gives {quiet}",
-                    info.id,
-                    preset.name
-                );
             }
         }
     }

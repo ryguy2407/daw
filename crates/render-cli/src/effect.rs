@@ -100,16 +100,20 @@ fn render_one(
     let seconds = l.len() as f64 / src.sample_rate as f64;
 
     let rms = |x: &[f32]| (x.iter().map(|s| s * s).sum::<f32>() / x.len().max(1) as f32).sqrt();
-    let diff: Vec<f32> = wet.iter().zip(dry).map(|(w, d)| w - d).collect();
+    // Compared over the dry render's length (the wet one may ring on after it).
+    let wet_part = &wet[..dry.len().min(wet.len())];
+    let diff: Vec<f32> = wet_part.iter().zip(dry).map(|(w, d)| w - d).collect();
     let db = |v: f32| 20.0 * v.max(1e-9).log10();
+    let wet_seconds = wet.len() as f64 / 2.0 / src.sample_rate as f64;
     println!(
-        "Wrote {} ({seconds:.1} s, preset: {})",
+        "Wrote {} ({wet_seconds:.1} s: rings on {:.1} s after the dry sound ends; preset: {})",
         out.display(),
+        wet_seconds - seconds,
         preset.map_or("(defaults)", |p| p.name)
     );
     println!(
         "Level: {:+.1} dB against the dry sound; the change itself is {:.1} dB below it",
-        db(rms(&wet)) - db(rms(dry)),
+        db(rms(wet_part)) - db(rms(dry)),
         db(rms(dry)) - db(rms(&diff)),
     );
     println!(
@@ -140,6 +144,7 @@ fn run(effect: Option<Box<dyn engine::Effect>>, src: &Source) -> Result<Vec<f32>
         // An audio track, hearing the input.
         shared.send(Command::SetTrackMonitor { track: 0, on: true });
     }
+    let has_effect = effect.is_some();
     if let Some(fx) = effect {
         host.insert_effect(0, 0, fx)
             .map_err(|_| "couldn't add the effect")?;
@@ -158,14 +163,25 @@ fn run(effect: Option<Box<dyn engine::Effect>>, src: &Source) -> Result<Vec<f32>
     } else {
         src.input.len()
     };
-    let total = length + (src.tail * rate) as usize;
+    // At least `tail` after the end; with an effect, carry on (up to 30 s more) until
+    // it has rung out: a whole second below -80 dB.
+    let at_least = length + (src.tail * rate) as usize;
+    let most = at_least
+        + if has_effect {
+            30 * src.sample_rate as usize
+        } else {
+            0
+        };
+    let ring_out = src.sample_rate as usize;
     let mut input = src.input.to_vec();
     if !input.is_empty() {
-        input.resize(total, 0.0);
+        input.resize(most, 0.0);
     }
-    let mut audio = vec![0.0f32; 2 * total];
+    let mut audio = vec![0.0f32; 2 * most];
+    let mut total = most;
     assert_no_alloc::assert_no_alloc(|| {
         let (mut pos, mut next) = (0, 0);
+        let mut quiet_since = 0;
         while pos < total {
             while src.input.is_empty() && next < events.len() && events[next].0 <= pos {
                 shared.send(match events[next].1 {
@@ -185,10 +201,18 @@ fn run(effect: Option<Box<dyn engine::Effect>>, src: &Source) -> Result<Vec<f32>
             } else {
                 &input[pos..end]
             };
-            host.process_with_input(block_in, &mut audio[2 * pos..2 * end], 2);
+            let block = &mut audio[2 * pos..2 * end];
+            host.process_with_input(block_in, block, 2);
+            if block.iter().any(|s| s.abs() >= 1e-4) {
+                quiet_since = end;
+            }
             pos = end;
+            if pos >= at_least && pos - quiet_since >= ring_out {
+                total = pos;
+            }
         }
     });
+    audio.truncate(2 * total);
     Ok(audio)
 }
 

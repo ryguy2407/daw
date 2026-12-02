@@ -75,6 +75,10 @@ jobs:
         run: cargo run -p render-cli -- effect distortion --preset all --out renders/fx-distortion-${{ runner.os }}
       - name: Render every bitcrush preset and check them
         run: cargo run -p render-cli -- effect bitcrush --preset all --out renders/fx-bitcrush-${{ runner.os }}
+      - name: Render every delay preset and check them
+        run: cargo run -p render-cli -- effect delay --preset all --out renders/fx-delay-${{ runner.os }}
+      - name: Render every reverb preset and check them
+        run: cargo run -p render-cli -- effect reverb --preset all --out renders/fx-reverb-${{ runner.os }}
 
       - uses: actions/upload-artifact@v7
         with:

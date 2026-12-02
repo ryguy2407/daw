@@ -66,7 +66,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (milestone 6 in progress: mixer and effects)
 Milestone 5 (Session View) is done; grid controllers are untested on hardware so far.
 Milestone 6 plan: (1) stereo mixer: pan, solo, master ✅ (2) `Effect` trait + per-track effect chain +
-filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb (tempo sync for delay and filter LFO) (4) sends/returns (2 return tracks)
+filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync for delay and filter LFO ✅ (4) sends/returns (2 return tracks)
 (5) mixer polish: peak hold, clip lights.
 
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
@@ -83,7 +83,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb (tempo sync
   rate conversion), `midi_to_hz`/`hz_to_midi`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`,
   `ParamDef::new` const), `Preset` (key→value pairs, unspecified = default), `apply_preset`, `preset_values`;
-  `effect`: `Effect` trait (stereo in place: `process(left, right)`, params/set_param/reset), `apply_effect_preset`,
+  `effect`: `Effect` trait (stereo in place: `process(left, right)`, params/set_param/reset, `set_tempo(bpm)` default
+  no-op — chain calls it on insert and on `SetTempo`; `set_sample_rate` may run on the audio thread so it must not
+  allocate: buffers are sized at creation), `apply_effect_preset`,
   `EffectChain` (fixed `[Option<Slot>; MAX_EFFECTS=8]` filled from the front: insert/remove/move by rotating, no
   alloc; bypass crossfades ~10 ms via a wet `Smoother`, settled-off effects aren't run). Each host track: mono
   instrument+clips+monitor → copied to L/R → `effects.process` → strip (volume/pan). Commands `InsertEffect/
@@ -143,8 +145,15 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb (tempo sync
   (LP/HP/BP, 12/24 dB (2 SVFs, first flat), resonance, LFO rate/depth (±3 oct)/spread; cutoff smoothed in
   octaves, coeffs every 16 samples), `distortion` (Shaper + DC blocker + Butterworth tone LP; **level-matched**:
   200 ms power followers in/out, gain = sqrt ratio clamped 0.01..4, + floor so silence = 1; mix, output),
-  `bitcrush` (dsp `Bitcrusher` per side, bits/rate/mix). Tests: presets valid, finite at any block size,
-  silence in → silence out.
+  `bitcrush` (dsp `Bitcrusher` per side, bits/rate/mix), `delay` (circular buffers, 4 s max, time from `sync.rs`
+  note divisions × tempo or ms, glides 80 ms on change (tape-like pitch bend, no clicks), feedback through
+  Butterworth low/high cut + tanh, ping-pong = mono in → left, crossed feedback), `reverb` (low cut → pre-delay →
+  4 integer Schroeder all-pass diffusers per side → 8-line FDN, Householder mix, per-line gain from RT60
+  (`10^(-3·len/decay)`), one-pole damping (flushed), ±0.25 ms wobble updated every 32 samples, Size scales lengths
+  0.4–2x (smoothed), L/R from different line sums + width; ~0.65% of a core). Filter has `lfo_sync` (Free, 1/16 …
+  4 bars). Delay/line reads wrap with comparisons, not `%` (halved reverb CPU). Tests: presets valid, finite at
+  any block size, silence in → a whole quiet second within 40 s; delay echo timing/feedback/ping-pong; reverb
+  RT60, density, width.
 - `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
   New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
   2 detuned osc → SVF with filter env → amp ADSR; voice steal = retrigger in place (phase/filter/level continuous).
@@ -200,7 +209,8 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb (tempo sync
   "ends silent" check), `render session [--bpm --metronome]` (`session.rs`: 4 tracks of example
   clips, panned, 3 scenes launched just before bar lines, stop all; **stereo** WAV, prints L/R balance), `render effect <id> [--preset P|all] [--midi] [--input wav]` (`effect.rs`: demo pattern on the
   subtractive synth (or input on an audio track) through the effect on track 0, stereo; also writes `-dry.wav`
-  / `dry.wav`; prints level change, CPU of the effect alone, runs checks; CI renders all presets),
+  / `dry.wav`; keeps rendering (≤30 s extra) until 1 s below -80 dB so tails ring out; prints level change,
+  CPU of the effect alone, runs checks; CI renders all presets),
   `render audio-loop --input v.wav` (`audio_loop.rs`:
   records 2 bars of input into an audio clip over the Bass clip, checks the take equals the input sample for
   sample, loops it 3x), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click

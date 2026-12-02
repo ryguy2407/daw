@@ -11,7 +11,7 @@ A personal, Ableton Live–style DAW written in Rust. See `CLAUDE.md` for the de
 | `crates/app` | The `daw` program: egui window + cpal audio output |
 | `crates/render-cli` | The `render` program: offline rendering to WAV + automatic checks |
 | `crates/instruments` | Built-in instruments + registry |
-| `crates/effects` | Built-in effects (filter, distortion, bitcrush) + registry |
+| `crates/effects` | Built-in effects (filter, distortion, bitcrush, delay, reverb) + registry |
 
 ## Linux / WSL (Ubuntu)
 
@@ -154,16 +154,23 @@ sound goes through the effects top to bottom, then the track's volume and pan. E
 Up to 8 per track; audio tracks have them too.
 
 - **Filter:** low-, high- or band-pass, 12 or 24 dB slope, resonance, and an LFO that sweeps
-  the cutoff (Spread offsets the right side for a moving stereo sweep). Presets: Dark, Thin,
-  Telephone, Wobble, Slow Sweep.
+  the cutoff, at a rate in Hz or in time with the song (**LFO Sync**: 1/16 … 4 bars); Spread
+  offsets the right side for a moving stereo sweep. Presets: Dark, Thin, Telephone, Wobble,
+  Slow Sweep.
 - **Distortion:** Soft (tube-like), Hard (clipping), Fold (wavefolder) or Fuzz, with Drive,
   Tone and Mix. Level-matched, so Drive changes the character rather than the volume; Output
   trims it. Presets: Warm Drive, Fuzz Box, Hard Clip, Wavefolder, Parallel Crunch.
 - **Bitcrush:** fewer bits and a lower sample rate. Presets: 8-bit Console, Lo-fi Sampler,
   Broken Toy, Subtle Grit.
+- **Delay:** echoes in time with the song (**Sync** on: 1/32 … 1 bar, T = triplet, D = dotted)
+  or in ms, with Feedback, Low/High Cut on the echoes (each repeat gets thinner and darker) and
+  Stereo or Ping-pong. Presets: Eighth Echo, Dotted Eighth, Ping-Pong, Slapback, Canyon Echo,
+  Dub Space.
+- **Reverb:** Size, Decay (time to fade by 60 dB), Pre-delay, Damping (how fast the highs die
+  away), Low Cut, Width. Presets: Small Room, Plate, Hall, Cathedral, Ambient Wash.
 
-`render effect <id>` plays the demo pattern (or `--input` audio) through an effect and also
-writes the dry version to compare.
+`render effect <id>` plays the demo pattern (or `--input` audio) through an effect, keeps going
+until any echoes or reverb tail have died away, and also writes the dry version to compare.
 
 ## Presets
 

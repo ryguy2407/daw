@@ -28,6 +28,24 @@ const SLOPE: usize = 3;
 const LFO_RATE: usize = 4;
 const LFO_DEPTH: usize = 5;
 const LFO_SPREAD: usize = 6;
+const LFO_SYNC: usize = 7;
+
+/// LFO Sync choices (one sweep per this many beats), "Free" = use LFO Rate in Hz.
+const SYNC_LABELS: &[&str] = &[
+    "Free", "1/16", "1/8T", "1/8", "1/4T", "1/4", "1/2", "1 bar", "2 bars", "4 bars",
+];
+const SYNC_BEATS: [f64; 10] = [
+    0.0,
+    0.25,
+    1.0 / 3.0,
+    0.5,
+    2.0 / 3.0,
+    1.0,
+    2.0,
+    4.0,
+    8.0,
+    16.0,
+];
 
 const PARAMS: &[ParamDef] = &[
     ParamDef::new(
@@ -93,6 +111,15 @@ const PARAMS: &[ParamDef] = &[
         Unit::Percent,
         Curve::Linear,
     ),
+    ParamDef::new(
+        "lfo_sync",
+        "LFO Sync",
+        0.0,
+        9.0,
+        0.0,
+        Unit::Choice(SYNC_LABELS),
+        Curve::Linear,
+    ),
 ];
 
 const PRESETS: &[Preset] = &[
@@ -119,7 +146,7 @@ const PRESETS: &[Preset] = &[
             ("cutoff", 350.0),
             ("resonance", 0.6),
             ("slope", 1.0),
-            ("lfo_rate", 3.0),
+            ("lfo_sync", 3.0), // 1/8: two wobbles a beat
             ("lfo_depth", 0.55),
         ],
     },
@@ -128,7 +155,7 @@ const PRESETS: &[Preset] = &[
         values: &[
             ("cutoff", 900.0),
             ("resonance", 0.5),
-            ("lfo_rate", 0.12),
+            ("lfo_sync", 9.0), // once every 4 bars
             ("lfo_depth", 0.6),
             ("lfo_spread", 0.5),
         ],
@@ -152,6 +179,9 @@ pub struct Filter {
     lfo_rate: f32,
     lfo_depth: f32,
     lfo_spread: f32,
+    /// Index into SYNC_BEATS (0 = free).
+    lfo_sync: usize,
+    bpm: f64,
     lfo_phase: f32,
     /// [left, right] x [stage 1, stage 2].
     filters: [[Svf; 2]; 2],
@@ -171,6 +201,8 @@ impl Filter {
             lfo_rate: 1.0,
             lfo_depth: 0.0,
             lfo_spread: 0.0,
+            lfo_sync: 0,
+            bpm: 120.0,
             lfo_phase: 0.0,
             filters: Default::default(),
             countdown: 0,
@@ -223,12 +255,21 @@ impl Effect for Filter {
             LFO_RATE => self.lfo_rate = value,
             LFO_DEPTH => self.lfo_depth = value,
             LFO_SPREAD => self.lfo_spread = value,
+            LFO_SYNC => self.lfo_sync = (value.round().max(0.0) as usize).min(SYNC_BEATS.len() - 1),
             _ => {}
         }
     }
 
+    fn set_tempo(&mut self, bpm: f64) {
+        self.bpm = bpm;
+    }
+
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let lfo_step = self.lfo_rate / self.sample_rate;
+        let hz = match self.lfo_sync {
+            0 => self.lfo_rate,
+            i => (self.bpm / 60.0 / SYNC_BEATS[i]) as f32,
+        };
+        let lfo_step = hz / self.sample_rate;
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             self.octaves.tick();
             self.resonance.tick();
@@ -300,6 +341,17 @@ mod tests {
         assert!(gain_db(&hp, 250.0) < -20.0 && gain_db(&hp, 10_000.0).abs() < 1.0);
         let bp = [(MODE, 2.0), (CUTOFF, 1000.0), (RESONANCE, 0.5)];
         assert!(gain_db(&bp, 1000.0).abs() < 1.0 && gain_db(&bp, 8000.0) < -12.0);
+    }
+
+    #[test]
+    fn synced_lfo_follows_the_tempo() {
+        let mut f = Filter::new(48_000.0);
+        f.set_param(LFO_SYNC, 5.0); // 1/4: once a beat
+        f.set_tempo(120.0);
+        let (mut l, mut r) = ([0.0f32; 12_000], [0.0f32; 12_000]);
+        f.process(&mut l, &mut r);
+        // 12 000 samples at 120 BPM = a quarter of a second = half a beat.
+        assert!((f.lfo_phase - 0.5).abs() < 1e-3, "{}", f.lfo_phase);
     }
 
     #[test]
