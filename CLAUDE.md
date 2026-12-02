@@ -66,7 +66,8 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (milestone 5 in progress: Session View)
 Milestone 5 plan: (1) transport + metronome ✅ (2) multiple tracks, each with its own instrument ✅
 (3) MIDI clips + clip grid, quantised launch (next bar), scenes ✅ (4) record MIDI into clips (count-in,
-overdub) ✅ (5) audio clips (record input into slots) ✅ (6) grid controllers (Launchpad / APC Mini).
+overdub) ✅ (5) audio clips (record input into slots) ✅ (6) grid controllers (Launchpad / APC Mini) ✅
+(untested on hardware so far).
 
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
   at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
@@ -158,7 +159,13 @@ overdub) ✅ (5) audio clips (record input into slots) ✅ (6) grid controllers 
   recording slot red (flashing while waiting); clip panel has Quantize (1/4..1/32); `TrackUi.audio` (instrument
   picker's "Audio track": no instrument, Monitor toggle, `send_settings`) — Rec on an audio track records the
   input into the selected empty slot (else first empty); audio clips orange, `wave_preview`; Load takes .mid or
-  .wav; input panel has "Recording offset" (ms);
+  .wav; input panel has "Recording offset" (ms); `controller.rs` (grid controllers: `Model::detect(port name)`
+  for APC Mini / mk2, Launchpad Mini MK3 / X / Pro MK3 (programmer mode via SysEx; skips DAW/MIDIIN2 ports),
+  pure `decode(msg) -> Action{Pad,Scene,StopTrack,Fader}` and `encode(spot, Light) -> MIDI` tables, unit-tested;
+  `Controller` = midir in+out, presses go through an mpsc channel + `ctx.request_repaint()`, lights sent only
+  when changed, all off + leave programmer mode on drop) with `ui/controller.rs` (Setup row, auto-connects the
+  first one found; keyboard auto-connect skips controllers; pad = launch / empty pad = stop track; APC faders →
+  volume via `fader_db`; `update_lights` each frame: first 8 tracks × 8 scenes);
   `toggle_record` picks the selected slot (or the track's first empty), `apply_recorded` mirrors engine notes, `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not

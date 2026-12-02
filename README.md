@@ -126,6 +126,14 @@ Try it in WSL without hearing it: `render session --metronome --out renders/sess
 `render audio-loop --input renders/voice.wav --out renders/audio-loop.wav` (records two bars of
 the test voice over a bass line, then loops them).
 
+**Grid controllers:** plug in an **APC Mini** (mk1 or mk2) or a **Launchpad Mini MK3 / X / Pro MK3**
+and it's picked up automatically (or choose it under **Setup → Controller**). The 8x8 pads are the
+first 8 tracks × 8 scenes: press a pad to launch that clip (an empty pad stops the track), the
+right-hand buttons launch scenes, and the stop buttons (APC: under the grid; Launchpad: top row)
+stop a track. On the APC the faders set track volume. Pads light up like the grid on screen:
+blue/yellow = MIDI clip, orange = audio clip, green = playing, flashing = waiting for the bar, red
+= recording.
+
 ## Tracks
 
 Each track column has its own instrument. Click a track's name to select it: the computer

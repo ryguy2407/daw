@@ -8,10 +8,12 @@ use engine::{Command, Host, HostShared, MAX_TRACKS};
 use instruments::INSTRUMENTS;
 
 use crate::audio::{self, AudioDevice, AudioOutput};
+use crate::controller::{Controller, Model};
 use crate::input::InputPanel;
 use crate::screenshot::Screenshot;
 use crate::track::TrackUi;
 
+mod controller;
 mod session;
 use crate::transport::TransportPanel;
 use crate::{keys, midi};
@@ -35,6 +37,12 @@ pub struct DawApp {
     midi_selected: Option<String>,
     midi: Option<midi::MidiConnection>,
     midi_error: Option<String>,
+
+    // Grid controller (Launchpad / APC Mini)
+    controller_ports: Vec<String>,
+    controller_selected: Option<String>,
+    controller: Option<Controller>,
+    controller_error: Option<String>,
 
     /// Audio input (mic or looped WAV) for instruments like the vocoder.
     input: InputPanel,
@@ -65,7 +73,7 @@ pub struct DawApp {
 }
 
 impl DawApp {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         let mut app = Self {
             shared: HostShared::new(),
             devices: Vec::new(),
@@ -76,6 +84,10 @@ impl DawApp {
             midi_selected: None,
             midi: None,
             midi_error: None,
+            controller_ports: Vec::new(),
+            controller_selected: None,
+            controller: None,
+            controller_error: None,
             input: InputPanel::new(),
             transport: TransportPanel::new(),
             tracks: vec![TrackUi::new(0, &INSTRUMENTS[0])],
@@ -93,9 +105,19 @@ impl DawApp {
             app.open_device(&d);
         }
         app.refresh_midi();
-        // Connect to the first MIDI keyboard automatically, if there is one.
-        if let Some(port) = app.midi_ports.first().cloned() {
+        // Connect to the first MIDI keyboard automatically, if there is one (a grid
+        // controller isn't a keyboard: it has its own row).
+        let keyboard = app
+            .midi_ports
+            .iter()
+            .find(|p| Model::detect(p).is_none() && !p.to_lowercase().contains("launchpad"))
+            .cloned();
+        if let Some(port) = keyboard {
             app.connect_midi(port);
+        }
+        app.refresh_controllers();
+        if let Some(port) = app.controller_ports.first().cloned() {
+            app.connect_controller(Some(port), ctx);
         }
         app
     }
@@ -283,6 +305,7 @@ impl DawApp {
         if let Some(err) = &self.midi_error {
             ui.colored_label(ui.visuals().warn_fg_color, err);
         }
+        self.controller_row(ui);
 
         let sample_rate = self.output.as_ref().map(|o| o.sample_rate);
         let needs_input = if self.tracks.iter().any(|t| t.audio) {
@@ -355,6 +378,7 @@ impl eframe::App for DawApp {
         // Free any instrument the audio thread has swapped out.
         self.shared.collect_garbage();
         self.apply_recorded();
+        self.update_controller();
         // Redraw a few times a second so the voice count stays current.
         ctx.request_repaint_after(Duration::from_millis(100));
 

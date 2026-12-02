@@ -1,4 +1,5 @@
 mod audio;
+mod controller;
 mod input;
 mod keys;
 mod knob;
@@ -29,6 +30,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "DAW",
         options,
-        Box::new(|_cc| Ok(Box::new(ui::DawApp::new()))),
+        Box::new(|cc| Ok(Box::new(ui::DawApp::new(&cc.egui_ctx)))),
     )
 }
