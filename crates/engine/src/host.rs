@@ -943,7 +943,13 @@ impl Host {
                     self.stop_all_clips_now();
                     self.transport.stop();
                 }
-                Command::SetTempo(bpm) => self.transport.set_bpm(bpm),
+                Command::SetTempo(bpm) => {
+                    self.transport.set_bpm(bpm);
+                    let bpm = self.transport.bpm();
+                    for t in &mut self.tracks {
+                        t.effects.set_tempo(bpm);
+                    }
+                }
                 Command::SetBeatsPerBar(n) => self.transport.set_beats_per_bar(n),
                 Command::SetMetronome(on) => self.metronome.enabled = on,
             }
@@ -1450,6 +1456,43 @@ mod tests {
         host.process(&mut buf, 2);
         assert!((buf[2 * 4799] - 1.5).abs() < 1e-6);
         assert!(matches!(shared.garbage.pop(), Some(Garbage::Effect(_))));
+    }
+
+    #[test]
+    fn effects_hear_the_tempo() {
+        use std::sync::Arc;
+        /// Reports the tempo it was given through a shared atomic.
+        struct TempoSpy(Arc<crate::AtomicF64>);
+        impl crate::Effect for TempoSpy {
+            fn name(&self) -> &str {
+                "spy"
+            }
+            fn params(&self) -> &'static [ParamDef] {
+                &[]
+            }
+            fn set_sample_rate(&mut self, _: f32) {}
+            fn set_tempo(&mut self, bpm: f64) {
+                self.0.set(bpm);
+            }
+            fn set_param(&mut self, _: usize, _: f32) {}
+            fn process(&mut self, _: &mut [f32], _: &mut [f32]) {}
+            fn reset(&mut self) {}
+        }
+        let shared = HostShared::new();
+        let mut host = Host::new(None, shared.clone(), 48_000.0);
+        let seen = Arc::new(crate::AtomicF64::new(0.0));
+        shared.send(Command::SetTempo(90.0));
+        host.process(&mut [0.0; 64], 2);
+        shared.send(Command::InsertEffect {
+            track: 2,
+            index: 0,
+            effect: Box::new(TempoSpy(seen.clone())),
+        });
+        host.process(&mut [0.0; 64], 2);
+        assert_eq!(seen.get(), 90.0, "told the tempo when added");
+        shared.send(Command::SetTempo(140.0));
+        host.process(&mut [0.0; 64], 2);
+        assert_eq!(seen.get(), 140.0, "and when it changes");
     }
 
     #[test]

@@ -17,7 +17,12 @@ pub trait Effect: Send {
     fn name(&self) -> &str;
     /// Parameter `id`s used by `set_param` are indices into this slice.
     fn params(&self) -> &'static [ParamDef];
+    /// May be called on the audio thread, so it must not allocate: size any buffers
+    /// when the effect is created (e.g. for a long-enough delay at a high rate).
     fn set_sample_rate(&mut self, sr: f32);
+    /// The song tempo, for effects that sync to it (delay times, LFOs). Called when
+    /// the effect is added and whenever the tempo changes.
+    fn set_tempo(&mut self, _bpm: f64) {}
     /// `value` is in the parameter's own units, clamped to its range.
     fn set_param(&mut self, id: usize, value: f32);
     /// Process a block of stereo audio in place. Both slices are the same length.
@@ -55,6 +60,7 @@ pub struct EffectChain {
     /// The sound before an effect, for crossfading while it's turned on or off.
     dry: [Vec<f32>; 2],
     sample_rate: f32,
+    bpm: f64,
 }
 
 impl EffectChain {
@@ -64,6 +70,7 @@ impl EffectChain {
             slots: std::array::from_fn(|_| None),
             dry: [vec![0.0; CHAIN_BLOCK], vec![0.0; CHAIN_BLOCK]],
             sample_rate,
+            bpm: 120.0,
         }
     }
 
@@ -87,6 +94,7 @@ impl EffectChain {
             return Err(effect);
         }
         effect.set_sample_rate(self.sample_rate);
+        effect.set_tempo(self.bpm);
         let index = index.min(len);
         // [a, b, c, None] with index 1 -> [a, None, b, c] -> [a, new, b, c].
         self.slots[index..=len].rotate_right(1);
@@ -143,6 +151,14 @@ impl EffectChain {
     pub fn snap_enabled(&mut self, index: usize, on: bool) {
         if let Some(Some(slot)) = self.slots.get_mut(index) {
             slot.wet.snap(if on { 1.0 } else { 0.0 });
+        }
+    }
+
+    /// Tell every effect the song tempo.
+    pub fn set_tempo(&mut self, bpm: f64) {
+        self.bpm = bpm;
+        for slot in self.slots.iter_mut().flatten() {
+            slot.effect.set_tempo(bpm);
         }
     }
 
