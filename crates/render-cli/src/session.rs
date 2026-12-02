@@ -1,7 +1,8 @@
 //! `render session`: a little Session View performance, scripted. Four tracks play the
 //! example clips; scenes are launched a beat or two before the bar line, so you can
 //! hear the launch quantise make them switch exactly on the bar. It's stereo: the
-//! tracks are panned to different places.
+//! tracks are panned to different places, and send to two return tracks (A: a hall
+//! reverb, B: a dotted-eighth delay).
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -10,20 +11,38 @@ use std::time::Instant;
 use engine::{Command, Host, HostShared, MidiClip, apply_preset};
 use instruments::INSTRUMENTS;
 
-/// (instrument id, preset, example clip name, scenes it's in, pan).
+/// (instrument id, preset, example clip name, scenes it's in, pan, sends to A and B).
 type TrackSpec = (
     &'static str,
     &'static str,
     &'static str,
     &'static [usize],
     f32,
+    [f32; 2],
 );
 const TRACKS: [TrackSpec; 4] = [
-    ("subtractive", "Fat Bass", "Bass", &[0, 1, 2], 0.0),
-    ("subtractive", "Warm Pad", "Chords", &[0, 1, 2], -0.5),
-    ("fm", "Mission Bell", "Arpeggio", &[1, 2], 0.7),
-    ("fm", "Whistle", "Melody", &[2], -0.2),
+    (
+        "subtractive",
+        "Fat Bass",
+        "Bass",
+        &[0, 1, 2],
+        0.0,
+        [0.0, 0.0],
+    ),
+    (
+        "subtractive",
+        "Warm Pad",
+        "Chords",
+        &[0, 1, 2],
+        -0.5,
+        [0.3, 0.0],
+    ),
+    ("fm", "Mission Bell", "Arpeggio", &[1, 2], 0.7, [0.5, 0.0]),
+    ("fm", "Whistle", "Melody", &[2], -0.2, [0.25, 0.35]),
 ];
+
+/// The return tracks: (effect id, preset), fully wet.
+const RETURNS: [(&str, &str); 2] = [("reverb", "Hall"), ("delay", "Dotted Eighth")];
 
 /// (beat, what to press). Each launch lands on the next bar (every 4 beats).
 fn script() -> Vec<(f64, Command)> {
@@ -40,7 +59,22 @@ pub fn render(bpm: f64, metronome: bool, sample_rate: u32, out: &Path) -> Result
     let shared = HostShared::new();
     let mut host = Host::new(None, shared.clone(), sr);
     let examples = engine::clip::examples();
-    for (track, &(id, preset, clip, scenes, pan)) in TRACKS.iter().enumerate() {
+    for (i, &(id, preset)) in RETURNS.iter().enumerate() {
+        let info = effects::find(id).ok_or_else(|| format!("no effect {id}"))?;
+        let mut fx = (info.create)(sr);
+        let p = info
+            .presets
+            .iter()
+            .find(|p| p.name == preset)
+            .ok_or_else(|| format!("no preset {preset}"))?;
+        engine::apply_effect_preset(fx.as_mut(), p);
+        if let Some(mix) = engine::param_index(info.params, "mix") {
+            fx.set_param(mix, 1.0);
+        }
+        host.insert_effect(engine::return_channel(i), 0, fx)
+            .map_err(|_| "couldn't add the return effect")?;
+    }
+    for (track, &(id, preset, clip, scenes, pan, sends)) in TRACKS.iter().enumerate() {
         let info = INSTRUMENTS
             .iter()
             .find(|i| i.id == id)
@@ -56,6 +90,9 @@ pub fn render(bpm: f64, metronome: bool, sample_rate: u32, out: &Path) -> Result
         // Turn the tracks down a little: four instruments add up.
         host.set_track_volume(track, 0.5);
         host.set_track_pan(track, pan);
+        for (send, gain) in sends.into_iter().enumerate() {
+            host.set_send(track, send, gain);
+        }
         let clip: &MidiClip = examples
             .iter()
             .find(|c| c.name == clip)
@@ -107,7 +144,7 @@ pub fn render(bpm: f64, metronome: bool, sample_rate: u32, out: &Path) -> Result
     println!(
         "Wrote {} ({seconds:.1} s at {bpm} BPM: scene 1 at bar 1, scene 2 at bar 5, \
          scene 3 at bar 9, stop at bar 13; bass centre, pad left, bell right, whistle a \
-         little left)",
+         little left; pad, bell and whistle in the hall reverb, whistle echoing)",
         out.display()
     );
     println!(
