@@ -186,6 +186,15 @@ lays a song out left to right: a lane per track, a ruler of bar numbers on top.
 - Launching a session clip takes its track off the timeline (the lane turns grey) until you click
   **Back to Arrangement**, as in Ableton.
 - **Export…** offers **Arrangement**: the whole timeline from the start to its last clip.
+- **Click a clip** on the timeline to edit it underneath: its notes in the piano roll, its name,
+  and its **Loop** length. These belong to that copy only.
+- **⟲ Loop**: drag along the top strip of the ruler to mark a stretch (or **Ctrl+L** to loop the
+  selected clip); while it's on, playing reaches the end and jumps back to its start. Session
+  clips play on regardless.
+- **● Record to Arrangement**: click it (it starts playing from the marker), then launch scenes
+  and clips (here or in the Session View, or from a grid controller): what plays is written onto
+  the timeline, exactly where it started and stopped. Click it again or Stop to finish (one
+  Ctrl+Z undoes it all), then **Back to Arrangement** to hear it back.
 
 ## Tracks
 

@@ -32,6 +32,6 @@ pub use instrument::{
 pub use params::{AtomicF32, AtomicF64};
 pub use preset_file::PresetFile;
 pub use record::{RecordEvent, RecordState};
-pub use session::{ClipState, MAX_SCENES, Quantize};
+pub use session::{ClipState, Launch, MAX_SCENES, Quantize};
 pub use tone::{TestTone, ToneParams};
 pub use transport::{Metronome, Transport};

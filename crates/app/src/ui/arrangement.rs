@@ -51,6 +51,17 @@ enum LoopDrag {
     New(f64),
 }
 
+/// Recording the session onto the timeline: what each track plays becomes clips.
+#[derive(Default)]
+struct Recording {
+    /// Engine track slot → (scene, song position it started, beats into the clip).
+    open: Vec<(usize, usize, f64, f64)>,
+    /// Finished: (engine track slot, the clip on the timeline).
+    done: Vec<(usize, Placement)>,
+    /// The transport has been seen playing (so a stop means "finished").
+    started: bool,
+}
+
 /// A clip being dragged.
 struct Drag {
     part: Part,
@@ -84,6 +95,8 @@ pub struct ArrangementView {
     pub loop_end: f64,
     pub loop_on: bool,
     loop_drag: Option<LoopDrag>,
+    /// Recording the session performance onto the timeline.
+    recording: Option<Recording>,
     /// The timeline was clicked last (not the piano roll): Delete and Ctrl+D act on
     /// the selected clip.
     focused: bool,
@@ -104,6 +117,7 @@ impl Default for ArrangementView {
             loop_end: 16.0,
             loop_on: false,
             loop_drag: None,
+            recording: None,
             focused: false,
         }
     }
@@ -307,6 +321,121 @@ impl DawApp {
         ));
     }
 
+    /// Turn recording onto the timeline on or off.
+    fn toggle_arrangement_record(&mut self) {
+        if self.arrangement.recording.is_some() {
+            self.finish_arrangement_record();
+            return;
+        }
+        let playing = self.shared.playing.load(Ordering::Relaxed);
+        let mut rec = Recording::default();
+        if playing {
+            // Clips already playing are recorded from here on.
+            let beat = self.shared.beat.get();
+            for t in &self.tracks {
+                let state = engine::ClipState::unpack(
+                    self.shared.clip_states[t.slot].load(Ordering::Relaxed),
+                );
+                if let Some(scene) = state.playing {
+                    let into = self.shared.clip_positions[t.slot].get();
+                    rec.open.push((t.slot, scene, beat, into));
+                }
+            }
+        } else {
+            self.shared.send(Command::PlayFrom(self.arrangement.marker));
+        }
+        self.arrangement.recording = Some(rec);
+        // No looping while recording (it would jump back over what's being written).
+        self.shared.send(Command::SetLoop(None));
+    }
+
+    /// Close a track's open clip at `end`, adding it to what's been recorded.
+    fn close_recorded(&mut self, slot: usize, end: f64) {
+        let Some(rec) = self.arrangement.recording.as_mut() else {
+            return;
+        };
+        let Some(at) = rec.open.iter().position(|o| o.0 == slot) else {
+            return;
+        };
+        let (_, scene, start, offset) = rec.open.remove(at);
+        let clip = self
+            .tracks
+            .iter()
+            .find(|t| t.slot == slot)
+            .and_then(|t| t.clips.get(scene).cloned().flatten())
+            .filter(|c| !c.is_open());
+        if let Some(clip) = clip
+            && end - start >= MIN_LENGTH
+        {
+            let len = clip.length().max(MIN_LENGTH);
+            rec.done.push((
+                slot,
+                Placement {
+                    start,
+                    length: end - start,
+                    offset: offset.rem_euclid(len),
+                    clip,
+                },
+            ));
+        }
+    }
+
+    /// Stop recording: write everything recorded onto the timelines (one undo step).
+    fn finish_arrangement_record(&mut self) {
+        let beat = self.shared.beat.get();
+        let open: Vec<usize> = self
+            .arrangement
+            .recording
+            .as_ref()
+            .map_or_else(Vec::new, |r| r.open.iter().map(|o| o.0).collect());
+        for slot in open {
+            self.close_recorded(slot, beat);
+        }
+        let Some(rec) = self.arrangement.recording.take() else {
+            return;
+        };
+        let mut lanes: Vec<(usize, Vec<Placement>)> = Vec::new();
+        for (slot, p) in rec.done {
+            let Some(i) = self.tracks.iter().position(|t| t.slot == slot) else {
+                continue;
+            };
+            let at = match lanes.iter().position(|(j, _)| *j == i) {
+                Some(at) => at,
+                None => {
+                    lanes.push((i, self.tracks[i].arrangement.clone()));
+                    lanes.len() - 1
+                }
+            };
+            lanes[at].1 = place(&lanes[at].1, p).0;
+        }
+        self.edit_lanes(lanes);
+        self.send_loop();
+    }
+
+    /// Every frame: take the engine's reports of clips starting and stopping, and if
+    /// recording onto the timeline, turn them into clips.
+    pub(super) fn poll_launches(&mut self) {
+        while let Some(l) = self.shared.launches.pop() {
+            if self.arrangement.recording.is_none() {
+                continue;
+            }
+            let slot = l.track;
+            self.close_recorded(slot, l.beat);
+            if let (Some(scene), Some(rec)) = (l.slot, self.arrangement.recording.as_mut()) {
+                rec.open.push((slot, scene, l.beat, 0.0));
+            }
+        }
+        // The transport stopped: recording's over.
+        let playing = self.shared.playing.load(Ordering::Relaxed);
+        if let Some(rec) = self.arrangement.recording.as_mut() {
+            if playing {
+                rec.started = true;
+            } else if rec.started {
+                self.finish_arrangement_record();
+            }
+        }
+    }
+
     /// Loop the selected clip (Ctrl+L).
     fn loop_selection(&mut self) {
         if let Some((i, index)) = self.selected_placement() {
@@ -358,6 +487,30 @@ impl DawApp {
                 self.shared.send(Command::BackToArrangement);
             }
             ui.separator();
+            let recording = self.arrangement.recording.is_some();
+            let flash = (ui.input(|i| i.time) * 4.0) as i64 % 2 == 0;
+            let rec = egui::Button::new(egui::RichText::new("● Record to Arrangement").color(
+                if recording && flash {
+                    Color32::from_rgb(230, 60, 60)
+                } else {
+                    ui.visuals().text_color()
+                },
+            ));
+            if ui
+                .add(rec)
+                .on_hover_text(
+                    "Play your scenes and clips in the Session View (or here) and they're \
+                     written onto the timeline as they play. Click again or Stop to finish. \
+                     Then click Back to Arrangement to hear the result.",
+                )
+                .clicked()
+            {
+                self.toggle_arrangement_record();
+            }
+            if recording {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(125));
+            }
             let lp = egui::Button::selectable(self.arrangement.loop_on, "⟲ Loop");
             if ui
                 .add(lp)
@@ -788,6 +941,41 @@ impl DawApp {
                 }
                 let selected = self.arrangement.selected == Some((t.slot, index));
                 draw_placement(&lane_painter, row, p, &x_at, selected, following, None);
+            }
+        }
+        // What's being recorded (shown as it grows).
+        if let Some(rec) = &self.arrangement.recording {
+            let now = self.shared.beat.get();
+            let open = rec.open.iter().filter_map(|&(slot, scene, start, offset)| {
+                let t = self.tracks.iter().find(|t| t.slot == slot)?;
+                let clip = t.clips.get(scene)?.clone()?;
+                Some((
+                    slot,
+                    Placement {
+                        start,
+                        length: (now - start).max(MIN_LENGTH),
+                        offset,
+                        clip,
+                    },
+                ))
+            });
+            for (slot, p) in rec.done.iter().cloned().chain(open) {
+                if let Some(i) = self.tracks.iter().position(|t| t.slot == slot) {
+                    let top = lanes.top() + i as f32 * LANE_H;
+                    let row = Rect::from_min_max(
+                        pos2(lanes.left(), top),
+                        pos2(lanes.right(), top + LANE_H),
+                    );
+                    draw_placement(
+                        &lane_painter,
+                        row,
+                        &p,
+                        &x_at,
+                        false,
+                        true,
+                        Some(Color32::from_rgb(150, 55, 55)),
+                    );
+                }
             }
         }
         // The clip being dragged, where it would land.

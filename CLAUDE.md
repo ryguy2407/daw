@@ -63,12 +63,24 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (Arrangement View, milestone 8: steps 1–2 done)
+### Current state (Arrangement View, milestone 8: steps 1–3 done)
 Arrangement plan: (1) engine lanes + PlayFrom + Back to Arrangement, project save/load/export,
 `render project --arrangement` ✅ (2) app Arrangement View: Session/Arrangement switch (Tab), ruler +
 start marker, lanes, move/trim/loop/duplicate/delete clips, right-click insert, "Add scene at the end",
-Export → Arrangement, undo ✅ (3) next: edit timeline clips in the piano roll, loop region, record a
-session performance into the arrangement.
+Export → Arrangement, undo ✅ (3) edit timeline clips in the piano roll, loop region, record a
+session performance into the arrangement ✅.
+Step 3: `placement_editor` (name, Loop length, piano roll keyed `(slot, SCENES + index)`; lane edits
+can merge like clip edits: `edit_lanes_merging`); Delete/Ctrl+D act on the timeline only if it was
+clicked last (`ArrangementView.focused`, clicking it clears the roll's selection). Engine loop:
+`Command::SetLoop(Option<(start, end)>)`; `process_with_input` cuts chunks at the loop end
+(`frames_to_loop_end`, not while recording a clip) and `loop_back` (leave_timelines, session players
+`shift(-len)` so they play on, `play_from(start + overshoot)`); chunk body is `render_chunk`, then
+`publish_state`. Project `loop_start/loop_end/loop_on`. Ruler top strip (`LOOP_H`): drag edges/
+body/new (`LoopDrag`), Ctrl+L. Launch reporting: `HostShared.launches: ArrayQueue<Launch{track,
+slot, beat}>` pushed whenever a player's playing slot changes (exact start = `playing_start`, stop =
+`switch_beat` or the beat before the command); the UI drains it every frame (`poll_launches`).
+Record to Arrangement: `Recording{open, done, started}`; PlayFrom(marker) if stopped, loop off
+while recording; finishes on click or transport stop → `place` each segment, one `edit_lanes`.
 Decided (2026-12, user): a launched session clip takes only its own track off the timeline (Ableton's
 way); other tracks keep playing the arrangement. Tab is taken in `raw_input_hook` (before egui's focus
 navigation) to switch views.

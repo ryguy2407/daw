@@ -159,6 +159,16 @@ impl ClipState {
     }
 }
 
+/// A track started playing a clip (`slot`) or stopped (None), at song position
+/// `beat`. The host reports these on `HostShared::launches`, so the app can write a
+/// performance into the Arrangement View.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Launch {
+    pub track: usize,
+    pub slot: Option<usize>,
+    pub beat: f64,
+}
+
 /// An audio clip fading out after it stopped or was switched away from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fade {
@@ -242,6 +252,13 @@ impl ClipPlayer {
     /// Nothing playing or fading: no audio to make.
     pub fn is_idle(&self) -> bool {
         self.playing.is_none() && self.fade.is_none() && self.switch.is_none()
+    }
+
+    /// Song position of a switch (launch or stop) in the block that [`events`](Self::events)
+    /// just made, which started at `b0` with `per_sample` beats per sample.
+    pub fn switch_beat(&self, b0: f64, per_sample: f64) -> Option<f64> {
+        self.switch
+            .map(|(offset, _)| b0 + offset as f64 * per_sample)
     }
 
     /// Song position where the playing clip's first loop started.

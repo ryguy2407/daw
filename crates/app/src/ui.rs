@@ -508,6 +508,7 @@ impl eframe::App for DawApp {
         // Free any instrument the audio thread has swapped out.
         self.shared.collect_garbage();
         self.apply_recorded();
+        self.poll_launches();
         self.update_controller();
         // Redraw a few times a second so the voice count stays current.
         ctx.request_repaint_after(Duration::from_millis(100));

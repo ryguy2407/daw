@@ -18,7 +18,7 @@ use crate::effect::{Effect, EffectChain};
 use crate::input::InputSource;
 use crate::mixer::Strip;
 use crate::record::{AudioTake, RecordEvent, RecordState, Recorder};
-use crate::session::{ClipPlayer, ClipState, EventBuf, MAX_SCENES, Quantize};
+use crate::session::{ClipPlayer, ClipState, EventBuf, Launch, MAX_SCENES, Quantize};
 use crate::transport::{Metronome, Transport};
 use crate::{AtomicF32, AtomicF64, Instrument};
 
@@ -247,6 +247,9 @@ pub struct HostShared {
     pub recorded: ArrayQueue<RecordEvent>,
     /// What the recorder is doing (see [`RecordState::pack`]).
     pub record_state: AtomicU32,
+    /// Every clip start and stop, for recording into the Arrangement View. The UI
+    /// should empty it regularly (if it fills, new ones are dropped).
+    pub launches: ArrayQueue<Launch>,
 }
 
 impl HostShared {
@@ -266,6 +269,7 @@ impl HostShared {
             clip_positions: std::array::from_fn(|_| AtomicF64::new(0.0)),
             following: std::array::from_fn(|_| AtomicBool::new(true)),
             recorded: ArrayQueue::new(8192),
+            launches: ArrayQueue::new(1024),
             record_state: AtomicU32::new(0),
         })
     }
@@ -353,6 +357,8 @@ pub struct Host {
     /// One track's clip note events for one chunk.
     events: EventBuf,
     launch_quantize: Quantize,
+    /// The clip each track's player was last reported playing (see `report_launches`).
+    reported: [Option<usize>; MAX_TRACKS],
     /// The song loop (start, end) in beats.
     loop_region: Option<(f64, f64)>,
     recorder: Option<Recorder>,
@@ -400,6 +406,7 @@ impl Host {
             scratch_r: vec![0.0; MAX_BLOCK],
             events: EventBuf::new(),
             launch_quantize: Quantize::Bars(1),
+            reported: [None; MAX_TRACKS],
             loop_region: None,
             recorder: None,
             audio_take: None,
@@ -891,11 +898,40 @@ impl Host {
         }
     }
 
+    /// Report clips that started or stopped since last time: a start at the song
+    /// position its clip started, a stop at `stop_beat`.
+    fn report_launches(&mut self, stop_beat: f64) {
+        for (t, track) in self.tracks.iter().enumerate() {
+            let now = track.player.state().playing;
+            if now != self.reported[t] {
+                self.reported[t] = now;
+                let beat = match now {
+                    Some(_) => track.player.playing_start().unwrap_or(stop_beat),
+                    None => stop_beat,
+                };
+                let _ = self.shared.launches.push(Launch {
+                    track: t,
+                    slot: now,
+                    beat,
+                });
+            }
+        }
+    }
+
     fn handle_commands(&mut self) {
         for _ in 0..MAX_COMMANDS_PER_BLOCK {
             let Some(cmd) = self.shared.commands.pop() else {
                 break;
             };
+            // (Before the command: a jump or stop happens where we were.)
+            let beat = self.transport.beat();
+            self.handle_command(cmd);
+            self.report_launches(beat);
+        }
+    }
+
+    fn handle_command(&mut self, cmd: Command) {
+        {
             match cmd {
                 Command::NoteOn { note, velocity } => self.live_note_on(note, velocity),
                 Command::NoteOff { note } => {
@@ -1288,6 +1324,21 @@ impl Host {
                 events.clear();
                 if playing {
                     track.player.events(&track.clips, b0, per, frames, events);
+                    let now = track.player.state().playing;
+                    if now != self.reported[t] {
+                        // A clip started or stopped in this chunk.
+                        self.reported[t] = now;
+                        let switched = track.player.switch_beat(b0, per).unwrap_or(b0);
+                        let _ = self.shared.launches.push(Launch {
+                            track: t,
+                            slot: now,
+                            beat: track
+                                .player
+                                .playing_start()
+                                .filter(|_| now.is_some())
+                                .unwrap_or(switched),
+                        });
+                    }
                     if track.player.state().playing.is_some() {
                         // A session clip took over from the timeline.
                         track.follow = false;
@@ -2150,6 +2201,35 @@ mod tests {
             out
         };
         assert_eq!(onsets(&session(true)), onsets(&session(false)));
+    }
+
+    #[test]
+    fn clip_starts_and_stops_are_reported_where_they_happen() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        host.set_clip(0, 0, one_note_clip(0.0, 1.0));
+        host.set_clip(0, 1, one_note_clip(0.0, 1.0));
+        shared.send(Command::LaunchClip { track: 0, slot: 0 });
+        let mut out = vec![0.0f32; 24_000]; // a beat
+        for block in out.chunks_mut(333) {
+            host.process(block, 1);
+        }
+        // Launched a beat in: waits for bar 2 (beat 4).
+        shared.send(Command::LaunchClip { track: 0, slot: 1 });
+        for _ in 0..4 {
+            for block in out.chunks_mut(333) {
+                host.process(block, 1);
+            }
+        }
+        shared.send(Command::Stop); // at beat 5
+        host.process(&mut out[..64], 1);
+        let got: Vec<Launch> = std::iter::from_fn(|| shared.launches.pop()).collect();
+        let want = [(Some(0), 0.0), (Some(1), 4.0), (None, 5.0)];
+        assert_eq!(got.len(), 3, "{got:?}");
+        for (g, (slot, beat)) in got.iter().zip(want) {
+            assert_eq!((g.track, g.slot), (0, slot));
+            assert!((g.beat - beat).abs() < 1e-6, "{got:?}");
+        }
     }
 
     #[test]
