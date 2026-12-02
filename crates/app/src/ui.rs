@@ -17,6 +17,7 @@ use crate::screenshot::Screenshot;
 use crate::track::{self, TrackUi};
 
 mod controller;
+mod history;
 mod session;
 pub(crate) mod set;
 use crate::transport::TransportPanel;
@@ -59,6 +60,8 @@ pub struct DawApp {
     returns: Vec<ReturnUi>,
     /// The return being edited below the grid (instead of the current track).
     editing_return: Option<usize>,
+    /// Undo/redo of clip edits.
+    history: history::History,
     /// The clip editor for MIDI clips.
     roll: crate::piano_roll::PianoRoll,
     /// Master volume (dB) and meter levels.
@@ -137,6 +140,7 @@ impl DawApp {
             tracks: vec![TrackUi::new(0, &INSTRUMENTS[0])],
             returns: ReturnUi::defaults(),
             editing_return: None,
+            history: Default::default(),
             roll: Default::default(),
             master_db: 0.0,
             master_meter: Meter::default(),
@@ -440,6 +444,7 @@ impl DawApp {
 impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.undo_keys(&ctx);
         self.handle_keys(&ctx);
         self.screenshot.update(&ctx);
         // Free any instrument the audio thread has swapped out.

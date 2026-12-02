@@ -603,7 +603,7 @@ impl DawApp {
         match result {
             Ok(clip) => {
                 self.clip_message = None;
-                self.tracks[i].set_clip(scene, Some(clip), &self.shared);
+                self.edit_clip(i, scene, Some(clip), false);
             }
             Err(e) => self.clip_message = Some(e),
         }
@@ -645,12 +645,12 @@ impl DawApp {
                     {
                         let bar = self.transport.beats_per_bar().max(1) as f64;
                         let clip = MidiClip::new("Clip", bar, Vec::new());
-                        self.tracks[i].set_clip(scene, Some(clip.into()), &self.shared);
+                        self.edit_clip(i, scene, Some(clip.into()), false);
                     }
                     ui.menu_button("Add example ▾", |ui| {
                         for clip in engine::clip::examples() {
                             if ui.button(&clip.name).clicked() {
-                                self.tracks[i].set_clip(scene, Some(clip.into()), &self.shared);
+                                self.edit_clip(i, scene, Some(clip.into()), false);
                                 ui.close();
                             }
                         }
@@ -682,16 +682,14 @@ impl DawApp {
                             format!("● Recording “{}”: {seconds:.1} s", clip.name),
                         );
                     } else {
-                        ui.label(format!(
-                            "“{}”, {seconds:.1} s of audio at {:.1} BPM",
-                            clip.name,
-                            data.bpm()
-                        ));
+                        self.name_box(ui, i, scene, &Clip::Audio(clip.clone()));
+                        ui.label(format!("{seconds:.1} s of audio at {:.1} BPM", data.bpm()));
                         self.length_and_delete(ui, i, scene, &Clip::Audio(clip.clone()));
                     }
                 }
                 Some(Clip::Midi(clip)) => {
-                    ui.label(format!("“{}”, {} notes", clip.name, clip.notes().len()));
+                    self.name_box(ui, i, scene, &Clip::Midi(clip.clone()));
+                    ui.label(format!("{} notes", clip.notes().len()));
                     let grid_name = GRID
                         .iter()
                         .find(|(g, _)| *g == self.roll.grid)
@@ -710,7 +708,7 @@ impl DawApp {
                         for (grid, name) in GRID {
                             if ui.button(name).clicked() {
                                 let snapped = clip.quantized(grid);
-                                self.tracks[i].set_clip(scene, Some(snapped.into()), &self.shared);
+                                self.edit_clip(i, scene, Some(snapped.into()), false);
                                 ui.close();
                             }
                         }
@@ -742,12 +740,14 @@ impl DawApp {
                         });
                     }
                     if let Some(edited) = out.commit {
-                        self.tracks[i].set_clip(scene, Some(edited.into()), &self.shared);
+                        self.edit_clip(i, scene, Some(edited.into()), false);
                     }
                     ui.weak(
-                        "Click to add a note (drag to make it longer) · drag to move · drag the \
-                         end to resize · double-click or right-click to delete · Alt: no snap · \
-                         wheel scrolls, Shift+wheel sideways, Ctrl+wheel zooms",
+                        "Click: add a note (drag to lengthen) · drag: move · drag the end: resize · \
+                         double/right-click or Delete: remove · Shift-drag: select with a box, \
+                         Shift-click: add to selection, Ctrl+A: all · drag the bars under the \
+                         notes: velocity · Alt: no snap · wheel: scroll, Shift+wheel: sideways, \
+                         Ctrl+wheel: zoom · Ctrl+Z / Ctrl+Shift+Z: undo / redo",
                     );
                 }
                 Clip::Audio(c) => wave_preview(ui, c, per_bar, playhead),
@@ -774,10 +774,42 @@ impl DawApp {
                     ..c.clone()
                 }),
             };
-            self.tracks[i].set_clip(scene, Some(resized), &self.shared);
+            self.edit_clip(i, scene, Some(resized), true);
         }
         if ui.button("Delete").clicked() {
-            self.tracks[i].set_clip(scene, None, &self.shared);
+            self.edit_clip(i, scene, None, false);
+        }
+        self.undo_buttons(ui);
+    }
+
+    /// The clip's name, editable.
+    fn name_box(&mut self, ui: &mut egui::Ui, i: usize, scene: usize, clip: &Clip) {
+        let mut name = clip.name().to_string();
+        let edit = ui
+            .add(egui::TextEdit::singleline(&mut name).desired_width(110.0))
+            .on_hover_text("Clip name");
+        if edit.changed() {
+            let mut renamed = clip.clone();
+            renamed.set_name(name);
+            self.edit_clip(i, scene, Some(renamed), true);
+        }
+    }
+
+    /// ↶ ↷: undo and redo clip edits.
+    fn undo_buttons(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .add_enabled(self.history.can_undo(), egui::Button::new("↶"))
+            .on_hover_text("Undo (Ctrl+Z)")
+            .clicked()
+        {
+            self.undo();
+        }
+        if ui
+            .add_enabled(self.history.can_redo(), egui::Button::new("↷"))
+            .on_hover_text("Redo (Ctrl+Shift+Z)")
+            .clicked()
+        {
+            self.redo();
         }
     }
 }

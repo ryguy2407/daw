@@ -340,6 +340,7 @@ impl DawApp {
         self.current = 0;
         self.editing_return = None;
         self.selected_clip = None;
+        self.history.clear();
         // Carry on numbering recordings after the set's own "Take n" clips.
         self.takes = self
             .tracks

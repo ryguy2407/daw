@@ -243,6 +243,13 @@ impl Clip {
         }
     }
 
+    pub fn set_name(&mut self, name: impl Into<String>) {
+        match self {
+            Clip::Midi(c) => c.name = name.into(),
+            Clip::Audio(c) => c.name = name.into(),
+        }
+    }
+
     /// Loop length in beats.
     pub fn length(&self) -> f64 {
         match self {
