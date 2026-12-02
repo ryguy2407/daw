@@ -43,6 +43,8 @@ pub struct TransportPanel {
     pub rec_bars: Option<u32>,
     count_in: u32,
     taps: Vec<Instant>,
+    /// Where Play starts (beats): the Arrangement View's start marker.
+    pub start: f64,
 }
 
 impl TransportPanel {
@@ -55,6 +57,7 @@ impl TransportPanel {
             rec_bars: None,
             count_in: 1,
             taps: Vec::new(),
+            start: 0.0,
         }
     }
 
@@ -96,11 +99,11 @@ impl TransportPanel {
         self.bpm
     }
 
-    fn toggle_play(shared: &HostShared) {
+    fn toggle_play(&self, shared: &HostShared) {
         if shared.playing.load(Ordering::Relaxed) {
             shared.send(Command::Stop);
         } else {
-            shared.send(Command::Play);
+            shared.send(Command::PlayFrom(self.start));
         }
     }
 
@@ -128,7 +131,7 @@ impl TransportPanel {
         // Space bar = play/stop, F9 = record (unless typing in a text box).
         let typing = ui.ctx().memory(|m| m.focused().is_some());
         if !typing && ui.input(|i| i.key_pressed(egui::Key::Space)) {
-            Self::toggle_play(shared);
+            self.toggle_play(shared);
         }
         let mut record = !typing && ui.input(|i| i.key_pressed(egui::Key::F9));
 
@@ -143,7 +146,7 @@ impl TransportPanel {
                 .on_hover_text("Space bar")
                 .clicked()
             {
-                Self::toggle_play(shared);
+                self.toggle_play(shared);
             }
             // Record: red while recording, flashing while counting in.
             let lit = rec_state.is_some_and(|r| r.started || flash);

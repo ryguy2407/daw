@@ -21,10 +21,10 @@ const SCENE_WIDTH: f32 = 70.0;
 const HEADER_H: f32 = 20.0;
 const CELL_H: f32 = 22.0;
 
-const PLAYING: Color32 = Color32::from_rgb(70, 170, 90);
+pub(super) const PLAYING: Color32 = Color32::from_rgb(70, 170, 90);
 const PLAYING_DIM: Color32 = Color32::from_rgb(40, 95, 55);
-const CLIP: Color32 = Color32::from_rgb(70, 95, 140);
-const AUDIO_CLIP: Color32 = Color32::from_rgb(150, 100, 50);
+pub(super) const CLIP: Color32 = Color32::from_rgb(70, 95, 140);
+pub(super) const AUDIO_CLIP: Color32 = Color32::from_rgb(150, 100, 50);
 const RECORDING: Color32 = Color32::from_rgb(200, 50, 50);
 const RECORDING_DIM: Color32 = Color32::from_rgb(110, 35, 35);
 /// Return track columns, a little different from tracks.
@@ -879,7 +879,7 @@ impl DawApp {
     }
 
     /// ↶ ↷: undo and redo clip edits.
-    fn undo_buttons(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn undo_buttons(&mut self, ui: &mut egui::Ui) {
         if ui
             .add_enabled(self.history.can_undo(), egui::Button::new("↶"))
             .on_hover_text("Undo (Ctrl+Z)")

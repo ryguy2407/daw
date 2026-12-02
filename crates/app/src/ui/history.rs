@@ -1,14 +1,16 @@
-//! Undo and redo for clip edits.
+//! Undo and redo for clip and timeline edits.
 //!
 //! Every change to a clip from the clip panel (notes, quantize, length, name, delete,
-//! new) goes through [`DawApp::edit_clip`], which remembers the clip before and after.
-//! Clips are cheap to copy here: an audio clip's samples are shared (`Arc`), not
-//! copied. Recordings aren't undoable (stop and delete the clip instead).
+//! new) goes through [`DawApp::edit_clip`], which remembers the clip before and after;
+//! every change to a track's Arrangement View timeline goes through
+//! [`DawApp::edit_lane`]. Clips are cheap to copy here: an audio clip's samples are
+//! shared (`Arc`), not copied. Recordings aren't undoable (stop and delete the clip
+//! instead).
 
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use engine::Clip;
+use engine::{Clip, Placement};
 
 use super::DawApp;
 
@@ -18,20 +20,52 @@ const MAX_UNDO: usize = 100;
 /// slot this close together count as one edit.
 const MERGE_WITHIN: Duration = Duration::from_millis(600);
 
-struct ClipEdit {
-    /// Engine track slot and scene.
+/// A timeline before and after: (engine track slot, before, after).
+type LaneChange = (usize, Vec<Placement>, Vec<Placement>);
+
+/// What changed: one clip slot (scene, before, after), or timelines (one edit can
+/// change several, like moving a clip to another track).
+#[derive(Clone)]
+enum Change {
+    Clip(usize, Option<Clip>, Option<Clip>),
+    Lanes(Vec<LaneChange>),
+}
+
+impl Change {
+    /// What it changed, for merging: the same slot, or the timeline.
+    fn target(&self) -> Option<usize> {
+        match self {
+            Change::Clip(scene, ..) => Some(*scene),
+            Change::Lanes(..) => None,
+        }
+    }
+
+    /// The other way round (to undo it).
+    fn reversed(self) -> Self {
+        match self {
+            Change::Clip(scene, before, after) => Change::Clip(scene, after, before),
+            Change::Lanes(lanes) => Change::Lanes(
+                lanes
+                    .into_iter()
+                    .map(|(slot, before, after)| (slot, after, before))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+struct Edit {
+    /// Engine track slot.
     slot: usize,
-    scene: usize,
-    before: Option<Clip>,
-    after: Option<Clip>,
+    change: Change,
     at: Instant,
     mergeable: bool,
 }
 
 #[derive(Default)]
 pub struct History {
-    undo: Vec<ClipEdit>,
-    redo: Vec<ClipEdit>,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
 }
 
 impl History {
@@ -49,31 +83,27 @@ impl History {
     }
 
     /// Remember an edit (`mergeable`: part of a drag, so it may join the last edit).
-    fn record(
-        &mut self,
-        slot: usize,
-        scene: usize,
-        before: Option<Clip>,
-        after: Option<Clip>,
-        mergeable: bool,
-    ) {
+    fn record(&mut self, slot: usize, change: Change, mergeable: bool) {
         let now = Instant::now();
         self.redo.clear();
         if mergeable
             && let Some(last) = self.undo.last_mut()
             && last.mergeable
-            && (last.slot, last.scene) == (slot, scene)
+            && last.slot == slot
+            && last.change.target() == change.target()
             && now.duration_since(last.at) < MERGE_WITHIN
         {
-            last.after = after;
+            // Keep the first edit's "before", take this one's "after".
+            if let (Change::Clip(_, _, after), Change::Clip(_, _, new)) = (&mut last.change, change)
+            {
+                *after = new;
+            }
             last.at = now;
             return;
         }
-        self.undo.push(ClipEdit {
+        self.undo.push(Edit {
             slot,
-            scene,
-            before,
-            after,
+            change,
             at: now,
             mergeable,
         });
@@ -95,33 +125,61 @@ impl DawApp {
     ) {
         let track = &mut self.tracks[i];
         let before = track.clips.get(scene).cloned().flatten();
-        self.history
-            .record(track.slot, scene, before, clip.clone(), mergeable);
+        let change = Change::Clip(scene, before, clip.clone());
+        self.history.record(track.slot, change, mergeable);
         track.set_clip(scene, clip, &self.shared);
+    }
+
+    /// Replace timelines (`(index into tracks, new timeline)`, here and in the
+    /// engine) as one undoable edit.
+    pub(super) fn edit_lanes(&mut self, lanes: Vec<(usize, Vec<Placement>)>) {
+        let Some(&(first, _)) = lanes.first() else {
+            return;
+        };
+        let mut changes = Vec::new();
+        for (i, placements) in lanes {
+            let track = &mut self.tracks[i];
+            changes.push((track.slot, track.arrangement.clone(), placements.clone()));
+            track.set_arrangement(placements, &self.shared);
+        }
+        let slot = self.tracks[first].slot;
+        self.history.record(slot, Change::Lanes(changes), false);
     }
 
     pub(super) fn undo(&mut self) {
         if let Some(edit) = self.history.undo.pop() {
-            self.apply_edit(edit.slot, edit.scene, edit.before.clone());
+            self.apply_edit(edit.slot, edit.change.clone().reversed());
             self.history.redo.push(edit);
         }
     }
 
     pub(super) fn redo(&mut self) {
         if let Some(edit) = self.history.redo.pop() {
-            self.apply_edit(edit.slot, edit.scene, edit.after.clone());
+            self.apply_edit(edit.slot, edit.change.clone());
             self.history.undo.push(edit);
         }
     }
 
-    /// Put a clip back (undo/redo), and show the slot it's in.
-    fn apply_edit(&mut self, slot: usize, scene: usize, clip: Option<Clip>) {
+    /// Make a change's "after" true (undo passes it reversed), and show where.
+    fn apply_edit(&mut self, slot: usize, change: Change) {
         // The track may have been removed since: then there's nothing to put back.
         let Some(i) = self.tracks.iter().position(|t| t.slot == slot) else {
             return;
         };
-        self.tracks[i].set_clip(scene, clip, &self.shared);
-        self.selected_clip = Some((slot, scene));
+        match change {
+            Change::Clip(scene, _, clip) => {
+                self.tracks[i].set_clip(scene, clip, &self.shared);
+                self.selected_clip = Some((slot, scene));
+            }
+            Change::Lanes(lanes) => {
+                for (slot, _, placements) in lanes {
+                    if let Some(t) = self.tracks.iter_mut().find(|t| t.slot == slot) {
+                        t.set_arrangement(placements, &self.shared);
+                    }
+                }
+                self.arrangement.selected = None;
+            }
+        }
         self.editing_return = None;
         if i != self.current {
             self.select_track(i);

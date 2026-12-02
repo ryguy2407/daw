@@ -16,6 +16,7 @@ use crate::returns::ReturnUi;
 use crate::screenshot::Screenshot;
 use crate::track::{self, TrackUi};
 
+mod arrangement;
 mod controller;
 mod history;
 mod session;
@@ -64,6 +65,8 @@ pub struct DawApp {
     history: history::History,
     /// The clip editor for MIDI clips.
     roll: crate::piano_roll::PianoRoll,
+    /// The Arrangement View (and which view is showing).
+    arrangement: arrangement::ArrangementView,
     /// Master volume (dB) and meter levels.
     master_db: f32,
     master_meter: Meter,
@@ -142,6 +145,7 @@ impl DawApp {
             editing_return: None,
             history: Default::default(),
             roll: Default::default(),
+            arrangement: Default::default(),
             master_db: 0.0,
             master_meter: Meter::default(),
             current: 0,
@@ -441,6 +445,33 @@ impl DawApp {
     }
 }
 
+impl DawApp {
+    /// Session / Arrangement tabs (Tab switches, unless typing).
+    fn view_switch(&mut self, ui: &mut egui::Ui) {
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        if !typing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+            self.arrangement.shown = !self.arrangement.shown;
+        }
+        ui.horizontal(|ui| {
+            let shown = self.arrangement.shown;
+            if ui
+                .selectable_label(!shown, "Session")
+                .on_hover_text("Tab")
+                .clicked()
+            {
+                self.arrangement.shown = false;
+            }
+            if ui
+                .selectable_label(shown, "Arrangement")
+                .on_hover_text("Tab")
+                .clicked()
+            {
+                self.arrangement.shown = true;
+            }
+        });
+    }
+}
+
 impl eframe::App for DawApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -472,9 +503,14 @@ impl eframe::App for DawApp {
                     .open(trouble.then_some(true))
                     .show(ui, |ui| self.device_section(ui));
                 ui.separator();
-                self.session_grid(ui);
-                ui.separator();
-                self.clip_panel(ui);
+                self.view_switch(ui);
+                if self.arrangement.shown {
+                    self.arrangement_view(ui);
+                } else {
+                    self.session_grid(ui);
+                    ui.separator();
+                    self.clip_panel(ui);
+                }
                 ui.separator();
                 let sample_rate = self.sample_rate();
                 match self.editing_return {

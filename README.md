@@ -167,6 +167,26 @@ Select a MIDI clip and its notes appear under the grid:
 - **Undo / redo** any clip edit with **Ctrl+Z** / **Ctrl+Shift+Z** (or **Ctrl+Y**), or ↶ ↷ in
   the clip panel: notes, velocity, quantize, length, name, deleting or adding a clip.
 
+## Arrangement View (the timeline)
+
+**Session** / **Arrangement** above the grid (or **Tab**) switches views. The Arrangement View
+lays a song out left to right: a lane per track, a ruler of bar numbers on top.
+
+- **Add scene at the end: 1 2 3…** copies a scene's clips onto the end of the song, all as long
+  as its longest clip: click 1, 1, 2, 3, 2 to sketch a song form from your scenes.
+- **Right-click** a lane to insert one of that track's clips there (or an empty MIDI clip). Each
+  one on the timeline is its own copy: editing the session clip doesn't change it.
+- **Drag** a clip to move it (also onto another track of the same kind); drag its **right edge**
+  to shorten it or to lengthen it (it loops: thin lines show where it repeats); drag its **left
+  edge** to trim the start. A clip dropped over others makes room for itself, like Ableton.
+- Clips snap to the grid lines (finer as you zoom in); hold **Alt** for no snap.
+  **Ctrl+D** duplicates the selected clip, **Del** deletes it, **Ctrl+Z** undoes.
+- **Ctrl**+wheel zooms, **Shift**+wheel scrolls. Click the ruler (or an empty spot) to set where
+  **Play** starts: the yellow marker. While playing, that jumps there.
+- Launching a session clip takes its track off the timeline (the lane turns grey) until you click
+  **Back to Arrangement**, as in Ableton.
+- **Export…** offers **Arrangement**: the whole timeline from the start to its last clip.
+
 ## Tracks
 
 Each track column has its own instrument. Click a track's name to select it: the computer
@@ -224,13 +244,14 @@ Every 2 minutes, unsaved work is also copied to an autosave in the app's data fo
 your own file). If the app closes without saving (a crash, a power cut), next time it offers to
 **Recover** that copy.
 
-**Export…** renders scenes to a stereo WAV (32-bit float) in the project's `Exports` folder:
-one scene, or every scene that has clips, one after another (a quick song sketch). **Bars** is
+**Export…** renders the arrangement or scenes to a stereo WAV (32-bit float) in the project's
+`Exports` folder: the Arrangement View timeline, one scene, or every scene that has clips, one
+after another (a quick song sketch). **Bars** is
 how long each scene plays (**Auto**: its longest clip). Each scene starts on a bar line, the
 metronome is left out, and echoes and reverb ring out at the end. **Show** opens the folder.
 In WSL: `render demo-project --out renders/projects` writes a demo set, and
 `render project renders/projects/Demo/Demo.dawset --out demo.wav [--scene 2] [--bars 4]`
-exports a set and checks it.
+(or `--arrangement`) exports a set and checks it.
 
 A project is a folder in `Documents/DAW Projects/<name>/`: `<name>.dawset` holds the set as
 readable JSON (tempo, tracks, instruments and their settings, mixer, effects, returns, MIDI

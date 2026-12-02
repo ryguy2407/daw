@@ -35,6 +35,8 @@ const DIRTY_CHECK_EVERY: f64 = 1.0;
 /// The Export row's choices.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExportForm {
+    /// The Arrangement View timeline (then `scene` and `bars` don't apply).
+    arrangement: bool,
     /// None = every scene with clips, in order.
     scene: Option<usize>,
     /// Bars per scene; 0 = each scene's own length (its longest clip).
@@ -341,6 +343,9 @@ impl DawApp {
         self.editing_return = None;
         self.selected_clip = None;
         self.history.clear();
+        // The timeline view starts at the top (and stays the view it was).
+        self.arrangement.reset();
+        self.transport.start = 0.0;
         // Carry on numbering recordings after the set's own "Take n" clips.
         self.takes = self
             .tracks
@@ -437,7 +442,11 @@ impl DawApp {
                 .on_hover_text("Render scenes to a WAV file")
                 .clicked()
             {
-                self.export = Some(self.export.unwrap_or_default());
+                let has_timeline = self.tracks.iter().any(|t| !t.arrangement.is_empty());
+                self.export = Some(self.export.unwrap_or(ExportForm {
+                    arrangement: has_timeline,
+                    ..ExportForm::default()
+                }));
             }
             if ui
                 .button("Folder")
@@ -482,36 +491,61 @@ impl DawApp {
         let used: Vec<usize> = (0..SCENES)
             .filter(|&s| self.tracks.iter().any(|t| t.clips[s].is_some()))
             .collect();
+        let has_timeline = self.tracks.iter().any(|t| !t.arrangement.is_empty());
         let mut go = false;
         let mut cancel = false;
         ui.horizontal_wrapped(|ui| {
             ui.label("Export:");
-            let shown = match form.scene {
-                None => "All scenes, in order".to_string(),
-                Some(s) => format!("Scene {}", s + 1),
+            let shown = match (form.arrangement, form.scene) {
+                (true, _) => "Arrangement".to_string(),
+                (false, None) => "All scenes, in order".to_string(),
+                (false, Some(s)) => format!("Scene {}", s + 1),
             };
             egui::ComboBox::from_id_salt("export scene")
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut form.scene, None, "All scenes, in order");
+                    if has_timeline
+                        && ui
+                            .selectable_label(form.arrangement, "Arrangement")
+                            .clicked()
+                    {
+                        form.arrangement = true;
+                    }
+                    let mut pick = |ui: &mut egui::Ui, scene: Option<usize>, name: String| {
+                        let on = !form.arrangement && form.scene == scene;
+                        if ui.selectable_label(on, name).clicked() {
+                            form.arrangement = false;
+                            form.scene = scene;
+                        }
+                    };
+                    pick(ui, None, "All scenes, in order".into());
                     for &s in &used {
-                        ui.selectable_value(&mut form.scene, Some(s), format!("Scene {}", s + 1));
+                        pick(ui, Some(s), format!("Scene {}", s + 1));
                     }
                 });
-            ui.label("Bars:");
-            ui.add(
-                egui::DragValue::new(&mut form.bars)
-                    .range(0..=256)
-                    .custom_formatter(|n, _| {
-                        if n == 0.0 {
-                            "Auto".into()
-                        } else {
-                            format!("{n}")
-                        }
-                    }),
-            )
-            .on_hover_text("Bars each scene plays (Auto: its longest clip)");
-            let ready = !used.is_empty();
+            if form.arrangement {
+                let bars = self.arrangement_bars();
+                ui.weak(format!("{bars} bar{}", if bars == 1 { "" } else { "s" }));
+            } else {
+                ui.label("Bars:");
+                ui.add(
+                    egui::DragValue::new(&mut form.bars)
+                        .range(0..=256)
+                        .custom_formatter(|n, _| {
+                            if n == 0.0 {
+                                "Auto".into()
+                            } else {
+                                format!("{n}")
+                            }
+                        }),
+                )
+                .on_hover_text("Bars each scene plays (Auto: its longest clip)");
+            }
+            let ready = if form.arrangement {
+                has_timeline
+            } else {
+                !used.is_empty()
+            };
             if ui.add_enabled(ready, egui::Button::new("Export")).clicked() {
                 go = true;
             }
@@ -561,16 +595,21 @@ impl DawApp {
             return;
         };
         let dir = dir.join("Exports");
-        let file = match form.scene {
-            None => format!("{name}.wav"),
-            Some(s) => format!("{name} - scene {}.wav", s + 1),
+        let file = match (form.arrangement, form.scene) {
+            (true, _) => format!("{name} - arrangement.wav"),
+            (false, None) => format!("{name}.wav"),
+            (false, Some(s)) => format!("{name} - scene {}.wav", s + 1),
         };
         let path = dir.join(file);
         let sample_rate = self.sample_rate().map_or(48_000, |r| r.round() as u32);
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = project::render(&p, &plan, sample_rate);
+            let r = if form.arrangement {
+                project::render_arrangement(&p, sample_rate)
+            } else {
+                project::render(&p, &plan, sample_rate)
+            };
             let peak = r.audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
             let result = engine::wav::write(&path, &r.audio, 2, sample_rate).map(|()| {
                 let seconds = r.audio.len() as f64 / 2.0 / sample_rate as f64;

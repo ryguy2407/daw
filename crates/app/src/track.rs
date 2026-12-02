@@ -132,6 +132,16 @@ impl TrackUi {
         (!self.arrangement.is_empty()).then(|| Box::new(Lane::new(self.arrangement.clone())))
     }
 
+    /// Replace the timeline, here and in the engine.
+    pub fn set_arrangement(&mut self, mut placements: Vec<Placement>, shared: &HostShared) {
+        placements.sort_by(|a, b| a.start.total_cmp(&b.start));
+        self.arrangement = placements;
+        shared.send(Command::SetLane {
+            track: self.slot,
+            lane: self.lane(),
+        });
+    }
+
     /// Settings that are sent as commands even to a fresh host.
     pub fn send_settings(&self, shared: &HostShared) {
         shared.send(Command::SetTrackMonitor {

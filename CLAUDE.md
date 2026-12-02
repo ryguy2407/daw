@@ -63,7 +63,27 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (Clip View editor done; next: Arrangement View, milestone 8)
+### Current state (Arrangement View, milestone 8: steps 1–2 done)
+Arrangement plan: (1) engine lanes + PlayFrom + Back to Arrangement, project save/load/export,
+`render project --arrangement` ✅ (2) app Arrangement View: Session/Arrangement switch (Tab), ruler +
+start marker, lanes, move/trim/loop/duplicate/delete clips, right-click insert, "Add scene at the end",
+Export → Arrangement, undo ✅ (3) next: edit timeline clips in the piano roll, loop region, record a
+session performance into the arrangement.
+Engine `arrangement.rs`: `Placement{start, length, offset, clip}` (clip loops to fill `length`;
+`clip_pos`), `Lane` (sorted placements; `events` = notes starting inside a placement, offs cut at its
+end, notes already under way skipped; `render_audio` with 2 ms edge fades). Host `Track{lane, follow,
+lane_fade}`: the timeline plays while `follow`; a session clip actually starting sets `follow=false`
+(`HostShared.following` for the UI) until `Command::BackToArrangement` (stops session clips);
+`Command::SetLane{track, lane}` (old → `Garbage::Lane`), `Command::PlayFrom(beat)` (stops session
+clips/recording, jumps); Stop/Play/PlayFrom call `leave_timelines` (release notes, fade audio out
+via `lane_fade`). Project `Track.arrangement: Vec<Placed{start,length,offset,clip}>`; audio files
+shared by `Arc::ptr_eq` on save (`trackN-arrangementK.wav` for new ones), shared again on load;
+`render::lane`, `Placed::{to,from}_placement`, `arrangement_end`, `render_arrangement` (shares
+`run` with `render`). App: `TrackUi.arrangement` + `set_arrangement`; `ui/arrangement.rs`
+(`ArrangementView{shown, marker, px_per_beat, view_start, selected (slot, index), drag, menu}`;
+pure `trim_start`, `clear_range`, `place` (makes room like Ableton), `grid_for` zoom, `hit`; all
+tested); history `Change::{Clip, Lanes(Vec<(slot, before, after)>)}` + `edit_lanes` (one undo step
+for multi-track edits); `TransportPanel.start` (Play = `PlayFrom(start)`); Export form `arrangement`.
 Clip View plan: (1) piano roll: add/move/resize/delete notes, grid snap, audition, scroll/zoom ✅ (2) velocity
 lane, multi-select (box, Shift-click), undo/redo (Ctrl+Z / Ctrl+Shift+Z), rename clips ✅ (3) audio clip settings:
 gain, original tempo, loop length ✅. `AudioClip` has `gain` (linear) and `tempo: Option<f64>` (per clip, so undo
@@ -266,7 +286,7 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
-- `render-cli` (binary `render`): `render tone …`, `render instrument <id> [--preset name|file.json|all] [--midi file.mid]
+- `render-cli` (binary `render`): `render project x.dawset --arrangement` exports the timeline (the demo set has one); `render tone …`, `render instrument <id> [--preset name|file.json|all] [--midi file.mid]
   [--input file.wav] [--transpose n]` (`--input` = mono audio_in via `Host::process_with_input`, resampled by
   `input.rs`, padded to full length; demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
   timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
