@@ -1,8 +1,13 @@
 //! Session View playback: each track has a row of clip slots and a [`ClipPlayer`] that
-//! plays at most one of them, looping, and switches clips on the beat.
+//! plays at most one of them, looping, and switches clips on the beat. MIDI clips
+//! become note events for the track's instrument; audio clips are mixed in directly.
 
 use crate::Instrument;
-use crate::clip::MidiClip;
+use crate::audio_clip::AudioClip;
+use crate::clip::Clip;
+
+/// The clip slots of one track.
+pub type Slots = [Option<Box<Clip>>];
 
 /// Clip slots per track (rows in the grid, "scenes").
 pub const MAX_SCENES: usize = 16;
@@ -154,6 +159,15 @@ impl ClipState {
     }
 }
 
+/// An audio clip fading out after it stopped or was switched away from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fade {
+    slot: usize,
+    /// Beats from the clip's start (keeps going while it fades).
+    pos: f64,
+    gain: f32,
+}
+
 /// Plays one track's clips. Keeps track of which notes it started, so it can always
 /// release them (when the clip stops, switches, or is edited).
 #[derive(Debug, Clone)]
@@ -161,6 +175,13 @@ pub struct ClipPlayer {
     playing: Option<Playing>,
     pending: Option<Pending>,
     held: [bool; 128],
+    /// A switch in the current block: (sample offset, what was playing before it).
+    switch: Option<(usize, Option<Playing>)>,
+    fade: Option<Fade>,
+}
+
+fn audio_clip(clips: &Slots, slot: usize) -> Option<&AudioClip> {
+    clips.get(slot)?.as_deref()?.as_audio()
 }
 
 impl ClipPlayer {
@@ -169,6 +190,8 @@ impl ClipPlayer {
             playing: None,
             pending: None,
             held: [false; 128],
+            switch: None,
+            fade: None,
         }
     }
 
@@ -180,10 +203,10 @@ impl ClipPlayer {
     }
 
     /// Where the playing clip is, in beats from its start (for progress display).
-    pub fn position(&self, clips: &[Option<Box<MidiClip>>], beat: f64) -> Option<f64> {
+    pub fn position(&self, clips: &Slots, beat: f64) -> Option<f64> {
         let p = self.playing?;
         let clip = clips.get(p.slot)?.as_ref()?;
-        Some((beat - p.start).max(0.0).rem_euclid(clip.length))
+        Some((beat - p.start).max(0.0).rem_euclid(clip.length()))
     }
 
     /// Launch clip `slot` (or stop, with None) at song position `at`.
@@ -191,11 +214,23 @@ impl ClipPlayer {
         self.pending = Some(Pending { slot, at });
     }
 
-    /// Stop straight away (e.g. the transport stopped). Follow with
-    /// [`release_all`](Self::release_all) to release the notes.
-    pub fn stop_now(&mut self) {
-        self.playing = None;
+    /// Stop straight away (e.g. the transport stopped at song position `beat`). Follow
+    /// with [`release_all`](Self::release_all) to release the notes. Audio fades out.
+    pub fn stop_now(&mut self, beat: f64) {
+        if let Some(p) = self.playing.take() {
+            self.fade = Some(Fade {
+                slot: p.slot,
+                pos: beat - p.start,
+                gain: 1.0,
+            });
+        }
         self.pending = None;
+        self.switch = None;
+    }
+
+    /// Nothing playing or fading: no audio to make.
+    pub fn is_idle(&self) -> bool {
+        self.playing.is_none() && self.fade.is_none() && self.switch.is_none()
     }
 
     /// Song position where the playing clip's first loop started.
@@ -251,7 +286,7 @@ impl ClipPlayer {
     /// [`EventBuf::sort`] after.
     pub fn events(
         &mut self,
-        clips: &[Option<Box<MidiClip>>],
+        clips: &Slots,
         b0: f64,
         per_sample: f64,
         frames: usize,
@@ -266,10 +301,12 @@ impl ClipPlayer {
             let at = p.at.max(b0);
             self.clip_events(clips, from, at, &offset, out);
             out.push(offset(at), NoteEvent::AllOff);
+            let before = self.playing;
             self.playing = p.slot.and_then(|slot| {
                 let has_clip = clips.get(slot).is_some_and(|c| c.is_some());
                 has_clip.then_some(Playing { slot, start: at })
             });
+            self.switch = Some((offset(at), before));
             self.pending = None;
             from = at;
         }
@@ -279,7 +316,7 @@ impl ClipPlayer {
     /// Events of the playing clip with times in `[from, to)`.
     fn clip_events(
         &self,
-        clips: &[Option<Box<MidiClip>>],
+        clips: &Slots,
         from: f64,
         to: f64,
         offset: &impl Fn(f64) -> usize,
@@ -288,7 +325,11 @@ impl ClipPlayer {
         let Some(p) = self.playing else {
             return;
         };
-        let Some(clip) = clips.get(p.slot).and_then(|c| c.as_deref()) else {
+        let Some(clip) = clips
+            .get(p.slot)
+            .and_then(|c| c.as_deref())
+            .and_then(Clip::as_midi)
+        else {
             return;
         };
         if to <= from {
@@ -319,6 +360,67 @@ impl ClipPlayer {
             }
         }
     }
+
+    /// Add the playing audio clip (if any) to one block of `out`, starting at song
+    /// position `b0`. Call after [`events`](Self::events) for the same block, and
+    /// every block even while the transport is stopped (so fade-outs finish).
+    /// `fade_step` is how much the gain drops per sample when fading out. `mute` =
+    /// (slot, until beat): that slot is being recorded, so it stays silent until then.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_audio(
+        &mut self,
+        clips: &Slots,
+        b0: f64,
+        per_sample: f64,
+        transport_playing: bool,
+        fade_step: f32,
+        mute: Option<(usize, f64)>,
+        out: &mut [f32],
+    ) {
+        let switch = self.switch.take().filter(|_| transport_playing);
+        let is_audio = |p: Option<Playing>| p.is_some_and(|p| audio_clip(clips, p.slot).is_some());
+        let before = switch.and_then(|(_, b)| b);
+        if self.fade.is_none() && !is_audio(self.playing) && !is_audio(before) {
+            return;
+        }
+        for (i, o) in out.iter_mut().enumerate() {
+            let beat = b0 + i as f64 * per_sample;
+            let mut current = self.playing;
+            if let Some((at, before)) = switch {
+                if i < at {
+                    current = before;
+                } else if i == at
+                    && let Some(b) = before
+                {
+                    // Switched away from: fade out from here.
+                    self.fade = Some(Fade {
+                        slot: b.slot,
+                        pos: beat - b.start,
+                        gain: 1.0,
+                    });
+                }
+            }
+            let mut s = 0.0;
+            if transport_playing
+                && let Some(p) = current
+                && let Some(clip) = audio_clip(clips, p.slot)
+                && !mute.is_some_and(|(slot, until)| slot == p.slot && beat < until)
+            {
+                s += clip.sample_at((beat - p.start).max(0.0).rem_euclid(clip.length));
+            }
+            if let Some(f) = self.fade.as_mut() {
+                if let Some(clip) = audio_clip(clips, f.slot) {
+                    s += clip.sample_at(f.pos.rem_euclid(clip.length)) * f.gain;
+                }
+                f.pos += per_sample;
+                f.gain -= fade_step;
+                if f.gain <= 0.0 {
+                    self.fade = None;
+                }
+            }
+            *o += s;
+        }
+    }
 }
 
 impl Default for ClipPlayer {
@@ -330,9 +432,9 @@ impl Default for ClipPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clip::ClipNote;
+    use crate::clip::{ClipNote, MidiClip};
 
-    fn clip(length: f64, notes: &[(f64, f64, u8)]) -> Option<Box<MidiClip>> {
+    fn clip(length: f64, notes: &[(f64, f64, u8)]) -> Option<Box<Clip>> {
         let notes = notes
             .iter()
             .map(|&(start, length, note)| ClipNote {
@@ -342,14 +444,14 @@ mod tests {
                 velocity: 1.0,
             })
             .collect();
-        Some(Box::new(MidiClip::new("t", length, notes)))
+        Some(Box::new(MidiClip::new("t", length, notes).into()))
     }
 
     /// Run the player over `beats` beats in blocks of `block` samples, 1 beat = 100
     /// samples. Returns (sample, event) for everything that happened.
     fn run(
         player: &mut ClipPlayer,
-        clips: &[Option<Box<MidiClip>>],
+        clips: &Slots,
         start: f64,
         beats: f64,
         block: usize,
@@ -455,7 +557,7 @@ mod tests {
         p.launch(Some(0), 0.0);
         run(&mut p, &clips, 0.0, 1.0, 64);
         assert!(p.held[60] && p.held[64]);
-        p.stop_now();
+        p.stop_now(0.0);
         p.release_all(None);
         assert!(!p.held.iter().any(|&h| h));
         // Launching an empty slot just stops.
@@ -482,5 +584,95 @@ mod tests {
         ] {
             assert_eq!(ClipState::unpack(s.pack()), s);
         }
+    }
+
+    /// A 1-beat audio clip of constant `level` (1 beat = 100 samples, as in `run`).
+    fn audio(level: f32) -> Option<Box<Clip>> {
+        // 100 samples a beat at 60 BPM = 100 Hz "sample rate". The fades are 2 ms,
+        // under a sample here, so the level is flat.
+        let samples = [level; 100];
+        let c = AudioClip::from_samples("a", &samples, 100.0, 60.0, 1);
+        Some(Box::new(c.into()))
+    }
+
+    fn render(player: &mut ClipPlayer, clips: &Slots, beats: f64, block: usize) -> Vec<f32> {
+        render_from(player, clips, 0.0, beats, block)
+    }
+
+    #[test]
+    fn audio_clips_switch_on_the_boundary_with_a_short_crossfade() {
+        let clips = [audio(0.5), audio(-0.5)];
+        for block in [1, 33, 512] {
+            let mut p = ClipPlayer::new();
+            p.launch(Some(0), 0.0);
+            let mut out = render(&mut p, &clips, 1.5, block);
+            p.launch(Some(1), 2.0);
+            out.extend(render_from(&mut p, &clips, 1.5, 1.5, block));
+            // Clip 0 until beat 2 (sample 200), then 4 samples of crossfade, then clip 1.
+            // (At this toy sample rate the 2 ms loop-edge fades are one silent sample
+            // where each loop starts: 0, 100, 200.)
+            assert_eq!(out[100], 0.0);
+            assert!(out[101..200].iter().all(|&s| s == 0.5), "block {block}");
+            assert_eq!(out[200], 0.0);
+            assert_eq!(out[201], 0.5 * 0.75 - 0.5);
+            assert!(out[204..300].iter().all(|&s| s == -0.5), "block {block}");
+        }
+    }
+
+    fn render_from(
+        player: &mut ClipPlayer,
+        clips: &Slots,
+        from: f64,
+        beats: f64,
+        block: usize,
+    ) -> Vec<f32> {
+        let per = 0.01;
+        let total = (beats / per).round() as usize;
+        let mut out = vec![0.0; total];
+        let mut ev = EventBuf::new();
+        let mut pos = 0;
+        while pos < total {
+            let frames = block.min(total - pos);
+            ev.clear();
+            let b0 = from + pos as f64 * per;
+            player.events(clips, b0, per, frames, &mut ev);
+            player.render_audio(
+                clips,
+                b0,
+                per,
+                true,
+                0.25,
+                None,
+                &mut out[pos..pos + frames],
+            );
+            pos += frames;
+        }
+        out
+    }
+
+    #[test]
+    fn stopping_audio_fades_out_even_with_the_transport_stopped() {
+        let clips = [audio(1.0)];
+        let mut p = ClipPlayer::new();
+        p.launch(Some(0), 0.0);
+        render(&mut p, &clips, 0.5, 64);
+        p.stop_now(0.5);
+        let mut out = [0.0; 8];
+        p.render_audio(&clips, 0.5, 0.01, false, 0.25, None, &mut out);
+        assert_eq!(out, [1.0, 0.75, 0.5, 0.25, 0.0, 0.0, 0.0, 0.0]);
+        assert!(p.is_idle());
+    }
+
+    #[test]
+    fn a_slot_being_recorded_stays_silent_until_its_end() {
+        let clips = [audio(1.0)];
+        let mut p = ClipPlayer::new();
+        p.launch(Some(0), 0.0);
+        let mut ev = EventBuf::new();
+        p.events(&clips, 0.0, 0.01, 200, &mut ev);
+        let mut out = [0.0; 200];
+        p.render_audio(&clips, 0.0, 0.01, true, 0.25, Some((0, 1.0)), &mut out);
+        assert!(out[..101].iter().all(|&s| s == 0.0));
+        assert!(out[101..].iter().all(|&s| s == 1.0));
     }
 }

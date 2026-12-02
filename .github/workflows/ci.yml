@@ -67,6 +67,8 @@ jobs:
         run: cargo run -p render-cli -- metronome --bpm 97.3 --beats-per-bar 3 --sample-rate 44100 --out renders/metronome-${{ runner.os }}.wav
       - name: Render a scripted session (clips + scenes) and check it
         run: cargo run -p render-cli -- session --metronome --out renders/session-${{ runner.os }}.wav
+      - name: Record the test voice into an audio clip, loop it and check it
+        run: cargo run -p render-cli -- audio-loop --input renders/voice.wav --out renders/audio-loop-${{ runner.os }}.wav
 
       - uses: actions/upload-artifact@v7
         with:

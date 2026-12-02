@@ -1,5 +1,6 @@
 //! The engine on the audio thread: a set of tracks (each with an instrument and a row
-//! of clip slots), the transport and the metronome, fed by a lock-free command queue.
+//! of clip slots, MIDI or audio), the transport and the metronome, fed by a lock-free
+//! command queue.
 //!
 //! Any thread (UI, MIDI) can push [`Command`]s; the audio thread applies them at the
 //! start of each buffer. Nothing here blocks or allocates on the audio thread.
@@ -10,10 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crossbeam_queue::ArrayQueue;
 use dsp::Smoother;
 
-use crate::clip::ClipNote;
-use crate::clip::MidiClip;
+use crate::audio_clip::FADE_SECONDS;
+use crate::clip::{Clip, ClipNote};
 use crate::input::InputSource;
-use crate::record::{RecordEvent, RecordState, Recorder};
+use crate::record::{AudioTake, RecordEvent, RecordState, Recorder};
 use crate::session::{ClipPlayer, ClipState, EventBuf, MAX_SCENES, Quantize};
 use crate::transport::{Metronome, Transport};
 use crate::{AtomicF32, AtomicF64, Instrument};
@@ -67,7 +68,7 @@ pub enum Command {
     SetClip {
         track: usize,
         slot: usize,
-        clip: Option<Box<MidiClip>>,
+        clip: Option<Box<Clip>>,
     },
     /// Launch a clip at the next quantise boundary (starts the transport if stopped).
     LaunchClip {
@@ -85,14 +86,16 @@ pub enum Command {
     SetLaunchQuantize(Quantize),
     /// Stop clips, release notes and remove the instrument and clips from a track.
     ClearTrack(usize),
-    /// Record live notes into a slot. `clip` must come from `MidiClip::for_recording`
-    /// (new recording) or `for_overdub` (adding to the clip already there), so there's
-    /// room for notes. Starts after the count-in if stopped, else at the next launch
-    /// boundary. `bars` = stop by itself after that many bars (new recordings only).
+    /// Record into a slot. A MIDI clip records live notes: it must come from
+    /// `MidiClip::for_recording` (new recording) or `for_overdub` (adding to the clip
+    /// already there), so there's room for notes. An audio clip (from
+    /// `AudioClip::for_recording`) records the audio input. Starts after the count-in if
+    /// stopped, else at the next launch boundary. `bars` = stop by itself after that
+    /// many bars (new recordings only).
     Record {
         track: usize,
         slot: usize,
-        clip: Box<MidiClip>,
+        clip: Box<Clip>,
         overdub: bool,
         bars: Option<u32>,
     },
@@ -101,6 +104,14 @@ pub enum Command {
     StopRecording,
     /// Bars of count-in before recording, when starting from stopped (0 = none).
     SetCountIn(u32),
+    /// How late the audio input arrives (ms): audio recordings are shifted this much
+    /// earlier so they line up with the beat.
+    SetInputLatency(f32),
+    /// Pass the audio input straight through a track (to hear yourself).
+    SetTrackMonitor {
+        track: usize,
+        on: bool,
+    },
     /// Replace the audio input (None = no input). The old one comes back as garbage.
     SetInput(Option<InputSource>),
     /// Start the transport from the top.
@@ -116,7 +127,7 @@ pub enum Command {
 /// memory on the audio thread isn't allowed).
 pub enum Garbage {
     Instrument(Box<dyn Instrument>),
-    Clip(Box<MidiClip>),
+    Clip(Box<Clip>),
     Input(InputSource),
 }
 
@@ -197,10 +208,12 @@ const NO_TRACK: u8 = u8::MAX;
 /// One track: an instrument, its clips, plus its volume and mute.
 struct Track {
     instrument: Option<Box<dyn Instrument>>,
-    clips: [Option<Box<MidiClip>>; MAX_SCENES],
+    clips: [Option<Box<Clip>>; MAX_SCENES],
     player: ClipPlayer,
     volume: f32,
     muted: bool,
+    /// Pass the audio input through.
+    monitor: bool,
     /// The gain actually applied, gliding towards `volume` (or 0 when muted).
     gain: Smoother,
 }
@@ -213,6 +226,7 @@ impl Track {
             player: ClipPlayer::new(),
             volume: 1.0,
             muted: false,
+            monitor: false,
             gain: Smoother::new(1.0, VOLUME_SMOOTH_MS, sample_rate),
         }
     }
@@ -234,7 +248,13 @@ pub struct Host {
     events: EventBuf,
     launch_quantize: Quantize,
     recorder: Option<Recorder>,
+    /// Audio being recorded (lives a little past the recorder: see `AudioTake`).
+    audio_take: Option<AudioTake>,
+    /// Input latency in samples.
+    input_latency: usize,
     count_in_bars: u32,
+    /// Audio clip fade-out speed (gain per sample).
+    fade_step: f32,
     /// All tracks mixed, for one chunk.
     mix: Vec<f32>,
     /// Holds one chunk of input audio, padded with silence if the caller ran short.
@@ -269,7 +289,10 @@ impl Host {
             events: EventBuf::new(),
             launch_quantize: Quantize::Bars(1),
             recorder: None,
+            audio_take: None,
+            input_latency: 0,
             count_in_bars: 1,
+            fade_step: (1.0 / (FADE_SECONDS * sample_rate as f64)) as f32,
             mix: vec![0.0; MAX_BLOCK],
             in_scratch: vec![0.0; MAX_BLOCK],
             input: None,
@@ -312,8 +335,8 @@ impl Host {
         &mut self,
         track: usize,
         slot: usize,
-        clip: Option<Box<MidiClip>>,
-    ) -> Option<Box<MidiClip>> {
+        clip: Option<Box<Clip>>,
+    ) -> Option<Box<Clip>> {
         let Some(t) = self.tracks.get_mut(track) else {
             return clip;
         };
@@ -325,7 +348,7 @@ impl Host {
             // (If the slot is now empty, the player stops.)
             t.player.release_all(t.instrument.as_mut());
             if clip.is_none() {
-                t.player.stop_now();
+                t.player.stop_now(self.transport.beat());
             }
         }
         std::mem::replace(&mut t.clips[slot], clip)
@@ -354,7 +377,7 @@ impl Host {
         &mut self,
         track: usize,
         slot: usize,
-        mut clip: Box<MidiClip>,
+        mut clip: Box<Clip>,
         overdub: bool,
         bars: Option<u32>,
     ) {
@@ -373,21 +396,37 @@ impl Host {
                 .play_from(-(self.count_in_bars as f64) * per_bar);
             0.0
         };
-        let overdub = overdub && self.tracks[track].clips[slot].is_some();
+        let audio = matches!(*clip, Clip::Audio(_));
+        let overdub = overdub && !audio && self.tracks[track].clips[slot].is_some();
         let end = if overdub {
             None
         } else {
             let length = bars.map(|b| b.max(1) as f64 * per_bar);
-            clip.length = length.unwrap_or(crate::clip::OPEN_LENGTH);
+            clip.set_length(length.unwrap_or(crate::clip::OPEN_LENGTH));
             length.map(|l| start + l)
         };
+        if let Clip::Audio(a) = &*clip {
+            // Played back at this tempo, the audio comes out at its original speed.
+            a.data.set_bpm(self.transport.bpm());
+            a.data.set_len(0);
+            self.audio_take = Some(AudioTake::new(track, slot, start, end, self.input_latency));
+        }
         if let Some(old) = self.set_clip(track, slot, Some(clip)) {
             self.throw_away(Garbage::Clip(old));
         }
+        // The clip plays while it's recorded, so it loops on straight after with no
+        // gap. (Audio stays silent until then: see `render_audio`'s `mute`.)
         if !self.tracks[track].player.is_playing_slot(slot) {
             self.tracks[track].player.launch(Some(slot), start);
         }
         self.recorder = Some(Recorder::new(track, slot, start, end, overdub));
+    }
+
+    /// The audio take for the same slot as the recorder.
+    fn take_for(&mut self, rec_track: usize, rec_slot: usize) -> Option<&mut AudioTake> {
+        self.audio_take
+            .as_mut()
+            .filter(|t| t.track == rec_track && t.slot == rec_slot)
     }
 
     /// Record button pressed again: see [`Command::StopRecording`].
@@ -413,7 +452,10 @@ impl Host {
         let (track, slot, start) = (rec.track, rec.slot, rec.start);
         // Set the loop length now, so playback loops exactly at the end.
         if let Some(clip) = self.tracks[track].clips[slot].as_mut() {
-            clip.length = end - start;
+            clip.set_length(end - start);
+        }
+        if let Some(take) = self.take_for(track, slot) {
+            take.end = Some(end);
         }
     }
 
@@ -427,6 +469,9 @@ impl Host {
             // Never started: put things back as they were (an empty slot).
             let (track, slot) = (rec.track, rec.slot);
             self.recorder = None;
+            if self.take_for(track, slot).is_some() {
+                self.audio_take = None;
+            }
             if let Some(old) = self.set_clip(track, slot, None) {
                 self.throw_away(Garbage::Clip(old));
             }
@@ -462,25 +507,30 @@ impl Host {
         for &(note, on, off, velocity) in &closed[..count] {
             self.record_note(&rec, note, on, off, velocity);
         }
+        if let Some(take) = self.take_for(rec.track, rec.slot) {
+            take.end = Some(end);
+        }
         let t = &mut self.tracks[rec.track];
         let Some(clip) = t.clips[rec.slot].as_mut() else {
             return;
         };
         if !rec.overdub {
-            clip.length = end - rec.start;
+            clip.set_length(end - rec.start);
         }
-        clip.tidy();
+        if let Some(midi) = clip.as_midi_mut() {
+            midi.tidy();
+        }
         let _ = self.shared.recorded.push(RecordEvent::Ended {
             track: rec.track,
             slot: rec.slot,
-            length: Some(clip.length),
+            length: Some(clip.length()),
         });
     }
 
     /// Add a played note (song positions `on`..`off`) to the clip being recorded.
     fn record_note(&mut self, rec: &Recorder, note: u8, on: f64, off: f64, velocity: f32) {
         let t = &mut self.tracks[rec.track];
-        let Some(clip) = t.clips[rec.slot].as_mut() else {
+        let Some(clip) = t.clips[rec.slot].as_mut().and_then(|c| c.as_midi_mut()) else {
             return;
         };
         let start = if rec.overdub {
@@ -509,8 +559,9 @@ impl Host {
     }
 
     fn stop_all_clips_now(&mut self) {
+        let beat = self.transport.beat();
         for t in &mut self.tracks {
-            t.player.stop_now();
+            t.player.stop_now(beat);
             t.player.release_all(t.instrument.as_mut());
         }
     }
@@ -683,15 +734,29 @@ impl Host {
                 } => self.start_recording(track, slot, clip, overdub, bars),
                 Command::StopRecording => self.stop_recording(),
                 Command::SetCountIn(bars) => self.count_in_bars = bars.min(4),
+                Command::SetInputLatency(ms) => {
+                    let samples = ms.clamp(0.0, 500.0) * 0.001 * self.sample_rate;
+                    self.input_latency = samples.round() as usize;
+                }
+                Command::SetTrackMonitor { track, on } => {
+                    if let Some(t) = self.tracks.get_mut(track) {
+                        t.monitor = on;
+                    }
+                }
                 Command::ClearTrack(track) if track < MAX_TRACKS => {
                     for slot in 0..MAX_SCENES {
                         if let Some(old) = self.set_clip(track, slot, None) {
                             self.throw_away(Garbage::Clip(old));
                         }
                     }
+                    if self.audio_take.as_ref().is_some_and(|t| t.track == track) {
+                        self.audio_take = None;
+                    }
+                    let beat = self.transport.beat();
                     let t = &mut self.tracks[track];
-                    t.player.stop_now();
+                    t.player.stop_now(beat);
                     t.player.release_all(t.instrument.as_mut());
+                    t.monitor = false;
                     if let Some(old) = self.set_instrument(track, None) {
                         self.throw_away(Garbage::Instrument(old));
                     }
@@ -710,8 +775,12 @@ impl Host {
                 Command::Play => self.transport.play(),
                 Command::Stop => {
                     self.end_recording_now();
-                    self.transport.stop();
+                    // Audio recorded so far is kept; the rest of the loop is silent.
+                    self.audio_take = None;
+                    // Clips first, while the transport still knows where they are
+                    // (audio clips fade out from there).
                     self.stop_all_clips_now();
+                    self.transport.stop();
                 }
                 Command::SetTempo(bpm) => self.transport.set_bpm(bpm),
                 Command::SetBeatsPerBar(n) => self.transport.set_beats_per_bar(n),
@@ -788,6 +857,22 @@ impl Host {
             mix.fill(0.0);
             let playing = self.transport.playing();
             let (b0, per) = (self.transport.beat(), self.transport.beats_per_sample());
+            // While a slot is recorded, its audio isn't played (that would echo the
+            // input) until the recording's end, where its first loop starts.
+            let mute = self
+                .audio_take
+                .as_ref()
+                .map(|t| (t.track, t.slot, t.end.unwrap_or(f64::INFINITY)));
+            // Audio being recorded: take this chunk of input.
+            if playing && let Some(take) = self.audio_take.as_mut() {
+                let done = match self.tracks[take.track].clips[take.slot].as_deref() {
+                    Some(Clip::Audio(clip)) => take.write(&clip.data, audio_in, b0, per, frames),
+                    _ => true, // the clip was replaced: nothing to record into
+                };
+                if done {
+                    self.audio_take = None;
+                }
+            }
             for (t, track) in self.tracks.iter_mut().enumerate() {
                 // Clip notes in this chunk, each at its exact sample.
                 let events = &mut self.events;
@@ -796,35 +881,61 @@ impl Host {
                     track.player.events(&track.clips, b0, per, frames, events);
                     events.sort();
                 }
-                let Some(inst) = track.instrument.as_mut() else {
+                let monitor = track.monitor && !audio_in.is_empty();
+                if track.instrument.is_none() && track.player.is_idle() && !monitor {
+                    // Nothing to hear (an empty track, or a stopped audio track).
                     for &(_, ev) in events.as_slice() {
                         track.player.apply(ev, None);
                     }
                     continue;
-                };
+                }
                 let buf = &mut self.scratch[..frames];
-                // Render up to each event, apply it, carry on: so a note that starts
-                // 300 samples into the chunk really starts there.
-                let mut pos = 0;
-                for &(offset, ev) in events.as_slice() {
-                    if offset > pos {
+                if let Some(inst) = track.instrument.as_mut() {
+                    // Render up to each event, apply it, carry on: so a note that
+                    // starts 300 samples into the chunk really starts there.
+                    let mut pos = 0;
+                    for &(offset, ev) in events.as_slice() {
+                        if offset > pos {
+                            let input = if audio_in.is_empty() {
+                                &[][..]
+                            } else {
+                                &audio_in[pos..offset]
+                            };
+                            inst.process(input, &mut buf[pos..offset]);
+                            pos = offset;
+                        }
+                        track.player.apply(ev, Some(&mut *inst));
+                    }
+                    if pos < frames {
                         let input = if audio_in.is_empty() {
                             &[][..]
                         } else {
-                            &audio_in[pos..offset]
+                            &audio_in[pos..]
                         };
-                        inst.process(input, &mut buf[pos..offset]);
-                        pos = offset;
+                        inst.process(input, &mut buf[pos..]);
                     }
-                    track.player.apply(ev, Some(&mut *inst));
+                } else {
+                    for &(_, ev) in events.as_slice() {
+                        track.player.apply(ev, None);
+                    }
+                    buf.fill(0.0);
                 }
-                if pos < frames {
-                    let input = if audio_in.is_empty() {
-                        &[][..]
-                    } else {
-                        &audio_in[pos..]
-                    };
-                    inst.process(input, &mut buf[pos..]);
+                let track_mute = mute
+                    .filter(|&(mt, _, _)| mt == t)
+                    .map(|(_, slot, until)| (slot, until));
+                track.player.render_audio(
+                    &track.clips,
+                    b0,
+                    per,
+                    playing,
+                    self.fade_step,
+                    track_mute,
+                    buf,
+                );
+                if monitor {
+                    for (b, &x) in buf.iter_mut().zip(audio_in) {
+                        *b += x;
+                    }
                 }
                 let mut peak = 0.0f32;
                 for (m, &s) in mix.iter_mut().zip(buf.iter()) {
@@ -894,7 +1005,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ParamDef;
+    use crate::{AudioClip, MidiClip, ParamDef};
 
     /// Minimal instrument for testing: outputs 0.5 while any note is held.
     struct Dummy {
@@ -1162,14 +1273,14 @@ mod tests {
         );
     }
 
-    fn one_note_clip(start: f64, length: f64) -> Option<Box<MidiClip>> {
+    fn one_note_clip(start: f64, length: f64) -> Option<Box<Clip>> {
         let note = crate::ClipNote {
             start,
             length,
             note: 60,
             velocity: 1.0,
         };
-        Some(Box::new(MidiClip::new("c", 4.0, vec![note])))
+        Some(Box::new(MidiClip::new("c", 4.0, vec![note]).into()))
     }
 
     /// First sample index where `out` (mono) changes to `value`, from `from`.
@@ -1296,7 +1407,7 @@ mod tests {
         shared.send(Command::Record {
             track: 0,
             slot: 1,
-            clip: Box::new(clip),
+            clip: Box::new(clip.into()),
             overdub,
             bars,
         });
@@ -1383,7 +1494,7 @@ mod tests {
             velocity: 1.0,
         };
         let clip = MidiClip::new("loop", 4.0, vec![first]);
-        host.set_clip(0, 1, Some(Box::new(clip.clone())));
+        host.set_clip(0, 1, Some(Box::new(clip.clone().into())));
         shared.send(Command::LaunchClip { track: 0, slot: 1 });
         run_beats(&mut host, 5.0); // second time round, beat 1
         record(&shared, true, None, clip.for_overdub()); // starts at beat 8
@@ -1448,5 +1559,138 @@ mod tests {
         host.process(&mut buf, 2);
         assert!(buf.iter().all(|&s| s == 0.0));
         assert!(matches!(shared.garbage.pop(), Some(Garbage::Input(_))));
+    }
+
+    /// Test input: a different value on every sample, so misalignment shows.
+    fn input_at(n: usize) -> f32 {
+        ((n * 7919) % 1000) as f32 / 1000.0 - 0.5
+    }
+
+    /// Like `run_beats`, feeding `input_at` from sample `*clock` on.
+    fn run_with_input(host: &mut Host, clock: &mut usize, beats: f64) -> Vec<f32> {
+        let mut out = vec![0.0f32; (beats * 24_000.0).round() as usize];
+        for block in out.chunks_mut(480) {
+            let input: Vec<f32> = (*clock..*clock + block.len()).map(input_at).collect();
+            *clock += block.len();
+            host.process_with_input(&input, block, 1);
+        }
+        out
+    }
+
+    fn record_audio(shared: &HostShared, bars: Option<u32>) -> Arc<crate::AudioData> {
+        let clip = AudioClip::for_recording("take", 10.0, 48_000.0);
+        let data = clip.data.clone();
+        shared.send(Command::Record {
+            track: 0,
+            slot: 1,
+            clip: Box::new(clip.into()),
+            overdub: false,
+            bars,
+        });
+        data
+    }
+
+    /// Output sample `i` of a loop should be recorded sample `i`, apart from the 2 ms
+    /// (96 sample) fades at each end of the loop.
+    fn assert_plays_back(out: &[f32], recorded_from: usize, len: usize) {
+        for i in (100..len - 100).step_by(37) {
+            assert!(
+                (out[i] - input_at(recorded_from + i)).abs() < 1e-6,
+                "loop sample {i}: {} vs {}",
+                out[i],
+                input_at(recorded_from + i)
+            );
+        }
+    }
+
+    #[test]
+    fn records_audio_after_the_count_in_and_loops_it() {
+        let shared = HostShared::new();
+        let mut host = Host::new(None, shared.clone(), 48_000.0);
+        shared.send(Command::SetMetronome(false));
+        let data = record_audio(&shared, Some(1));
+        let mut clock = 0;
+        // One bar of count-in (samples 0..96 000), then a bar of recording.
+        let count_in = run_with_input(&mut host, &mut clock, 4.0);
+        let during = run_with_input(&mut host, &mut clock, 4.0);
+        assert!(
+            count_in.iter().chain(&during).all(|&s| s == 0.0),
+            "the input isn't heard (no monitoring) nor echoed by the clip"
+        );
+        assert_eq!(data.len(), 96_000);
+        assert_eq!(data.bpm(), 120.0);
+        // Straight on into the first loop, then the second: both play the take.
+        let first = run_with_input(&mut host, &mut clock, 4.0);
+        assert_eq!(
+            recorded(&shared),
+            [RecordEvent::Ended {
+                track: 0,
+                slot: 1,
+                length: Some(4.0)
+            }]
+        );
+        let second = run_with_input(&mut host, &mut clock, 4.0);
+        assert_plays_back(&first, 96_000, 96_000);
+        assert_plays_back(&second, 96_000, 96_000);
+        // (Equal but for float rounding in the song position.)
+        let diff = first
+            .iter()
+            .zip(&second)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(diff < 1e-4, "loops differ by {diff}");
+    }
+
+    #[test]
+    fn audio_recording_allows_for_input_latency() {
+        let shared = HostShared::new();
+        let mut host = Host::new(None, shared.clone(), 48_000.0);
+        shared.send(Command::SetMetronome(false));
+        shared.send(Command::SetInputLatency(10.0)); // 480 samples
+        shared.send(Command::SetCountIn(0));
+        let data = record_audio(&shared, Some(1));
+        let mut clock = 0;
+        run_with_input(&mut host, &mut clock, 4.0);
+        assert_eq!(data.len(), 96_000 - 480, "the last 10 ms are still to come");
+        let first = run_with_input(&mut host, &mut clock, 4.0);
+        assert_eq!(data.len(), 96_000);
+        assert_plays_back(&first, 480, 96_000);
+    }
+
+    #[test]
+    fn open_audio_recording_ends_on_the_bar_and_monitoring_passes_input() {
+        let shared = HostShared::new();
+        let mut host = Host::new(None, shared.clone(), 48_000.0);
+        shared.send(Command::SetMetronome(false));
+        shared.send(Command::SetCountIn(0));
+        shared.send(Command::SetTrackMonitor { track: 0, on: true });
+        let data = record_audio(&shared, None);
+        let mut clock = 0;
+        let out = run_with_input(&mut host, &mut clock, 5.0);
+        assert_eq!(out[1000], input_at(1000), "monitoring: hear the input");
+        shared.send(Command::SetTrackMonitor {
+            track: 0,
+            on: false,
+        });
+        shared.send(Command::StopRecording); // in bar 2: ends at beat 8
+        run_with_input(&mut host, &mut clock, 3.0);
+        assert_eq!(data.len(), 192_000);
+        let first = run_with_input(&mut host, &mut clock, 8.0);
+        assert_eq!(
+            recorded(&shared),
+            [RecordEvent::Ended {
+                track: 0,
+                slot: 1,
+                length: Some(8.0)
+            }]
+        );
+        assert_plays_back(&first, 0, 192_000);
+        // Stopping the transport fades the clip out rather than cutting it.
+        run_with_input(&mut host, &mut clock, 0.5);
+        shared.send(Command::Stop);
+        let mut tail = [0.0f32; 200];
+        host.process(&mut tail, 1);
+        assert!(tail[0] != 0.0, "still sounding as it starts to fade");
+        assert!(tail[96..].iter().all(|&s| s == 0.0), "silent after 2 ms");
     }
 }

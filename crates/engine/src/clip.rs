@@ -1,9 +1,11 @@
-//! MIDI clips: a loop of notes, timed in beats.
+//! Clips: a loop of notes ([`MidiClip`]) or of audio ([`AudioClip`]), in a [`Clip`].
 //!
 //! Times in beats (not seconds) mean a clip follows the tempo: change the BPM and it
 //! plays faster or slower, like any DAW.
 
 use midly::{MidiMessage, Smf, Timing, TrackEventKind};
+
+use crate::audio_clip::AudioClip;
 
 /// Shortest note kept, in beats (shorter ones are lengthened to this).
 const MIN_NOTE: f64 = 1.0 / 64.0;
@@ -217,6 +219,89 @@ impl MidiClip {
         let bar = beats_per_bar.max(1) as f64;
         let length = ((end - 1e-6) / bar).ceil().max(1.0) * bar;
         Ok(Self::new(name, length, notes))
+    }
+}
+
+/// What a clip slot holds: notes for the track's instrument, or audio.
+#[derive(Debug, Clone)]
+pub enum Clip {
+    Midi(MidiClip),
+    Audio(AudioClip),
+}
+
+impl Clip {
+    pub fn name(&self) -> &str {
+        match self {
+            Clip::Midi(c) => &c.name,
+            Clip::Audio(c) => &c.name,
+        }
+    }
+
+    /// Loop length in beats.
+    pub fn length(&self) -> f64 {
+        match self {
+            Clip::Midi(c) => c.length,
+            Clip::Audio(c) => c.length,
+        }
+    }
+
+    pub fn set_length(&mut self, length: f64) {
+        match self {
+            Clip::Midi(c) => c.length = length,
+            Clip::Audio(c) => c.length = length,
+        }
+    }
+
+    /// Still being recorded with no length decided yet?
+    pub fn is_open(&self) -> bool {
+        self.length() >= OPEN_LENGTH
+    }
+
+    /// The length to show: for an open recording, what's there so far rounded up to
+    /// bars.
+    pub fn shown_length(&self, beats_per_bar: u32) -> f64 {
+        match self {
+            Clip::Midi(c) => c.shown_length(beats_per_bar),
+            Clip::Audio(c) if c.is_open() => {
+                let bar = beats_per_bar.max(1) as f64;
+                let beats = c.data.len() as f64 / c.data.samples_per_beat();
+                (beats / bar).ceil().max(1.0) * bar
+            }
+            Clip::Audio(c) => c.length,
+        }
+    }
+
+    pub fn as_midi(&self) -> Option<&MidiClip> {
+        match self {
+            Clip::Midi(c) => Some(c),
+            Clip::Audio(_) => None,
+        }
+    }
+
+    pub fn as_midi_mut(&mut self) -> Option<&mut MidiClip> {
+        match self {
+            Clip::Midi(c) => Some(c),
+            Clip::Audio(_) => None,
+        }
+    }
+
+    pub fn as_audio(&self) -> Option<&AudioClip> {
+        match self {
+            Clip::Audio(c) => Some(c),
+            Clip::Midi(_) => None,
+        }
+    }
+}
+
+impl From<MidiClip> for Clip {
+    fn from(c: MidiClip) -> Self {
+        Clip::Midi(c)
+    }
+}
+
+impl From<AudioClip> for Clip {
+    fn from(c: AudioClip) -> Self {
+        Clip::Audio(c)
     }
 }
 

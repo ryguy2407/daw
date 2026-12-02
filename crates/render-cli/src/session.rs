@@ -52,7 +52,7 @@ pub fn render(bpm: f64, metronome: bool, sample_rate: u32, out: &Path) -> Result
             .find(|c| c.name == clip)
             .ok_or_else(|| format!("no example clip {clip}"))?;
         for &scene in scenes {
-            host.set_clip(track, scene, Some(Box::new(clip.clone())));
+            host.set_clip(track, scene, Some(Box::new(clip.clone().into())));
         }
     }
     host.snap_volumes();

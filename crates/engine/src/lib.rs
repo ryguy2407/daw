@@ -2,6 +2,7 @@
 //! The `Instrument` trait lives here so the engine can host any instrument without
 //! knowing about specific ones. The mixer comes later.
 
+pub mod audio_clip;
 pub mod clip;
 pub mod host;
 pub mod input;
@@ -14,7 +15,8 @@ pub mod tone;
 pub mod transport;
 pub mod wav;
 
-pub use clip::{ClipNote, MidiClip};
+pub use audio_clip::{AudioClip, AudioData};
+pub use clip::{Clip, ClipNote, MidiClip};
 pub use host::{Command, Garbage, Host, HostShared, MAX_TRACKS};
 pub use input::InputSource;
 pub use instrument::{Curve, Instrument, ParamDef, Preset, Unit, apply_preset, param_index};

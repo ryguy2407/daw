@@ -6,10 +6,12 @@
 //!     cargo run -p render-cli -- demo-midi --out demo.mid
 //!     cargo run -p render-cli -- test-voice --out voice.wav     (also writes voice.mid)
 //!     cargo run -p render-cli -- instrument vocoder --input voice.wav --midi voice.mid --out robot.wav
+//!     cargo run -p render-cli -- audio-loop --input voice.wav --out loop.wav
 //!     cargo run -p render-cli -- list
 //!     cargo run -p render-cli -- check some.wav
 
 mod analysis;
+mod audio_loop;
 mod clicks;
 mod pattern;
 mod session;
@@ -145,6 +147,20 @@ enum Command {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Record two bars of an input WAV into an audio clip over a bass line, then loop
+    /// it, and check the recording matches the input sample for sample.
+    AudioLoop {
+        /// The audio to record (e.g. from `test-voice`).
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long, default_value_t = 120.0)]
+        bpm: f64,
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Output .wav file.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// List instruments, their parameters and presets.
     List,
     /// Analyse an existing WAV file with the same automatic checks.
@@ -209,6 +225,14 @@ fn main() -> ExitCode {
         } => {
             session::render(bpm, metronome, sample_rate, &out).and_then(|()| check_file(&out, true))
         }
+        Command::AudioLoop {
+            input,
+            bpm,
+            sample_rate,
+            out,
+        } => load_input(&input, sample_rate)
+            .and_then(|input| audio_loop::render(&input, bpm, sample_rate, &out))
+            .and_then(|()| check_file(&out, true)),
         Command::List => {
             list();
             Ok(true)
