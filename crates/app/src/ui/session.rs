@@ -683,7 +683,8 @@ impl DawApp {
                         );
                     } else {
                         self.name_box(ui, i, scene, &Clip::Audio(clip.clone()));
-                        ui.label(format!("{seconds:.1} s of audio at {:.1} BPM", data.bpm()));
+                        ui.label(format!("{seconds:.1} s"));
+                        self.audio_settings(ui, i, scene, &clip);
                         self.length_and_delete(ui, i, scene, &Clip::Audio(clip.clone()));
                     }
                 }
@@ -782,6 +783,88 @@ impl DawApp {
         self.undo_buttons(ui);
     }
 
+    /// An audio clip's gain and tempo.
+    fn audio_settings(&mut self, ui: &mut egui::Ui, i: usize, scene: usize, clip: &AudioClip) {
+        let mut db = if clip.gain <= 0.0 {
+            track::MIN_DB
+        } else {
+            20.0 * clip.gain.log10()
+        };
+        let gain = ui
+            .add(
+                egui::DragValue::new(&mut db)
+                    .range(track::MIN_DB..=12.0)
+                    .speed(0.2)
+                    .max_decimals(1)
+                    .custom_formatter(|db, _| {
+                        if db <= track::MIN_DB as f64 {
+                            "Gain -inf".into()
+                        } else {
+                            format!("Gain {db:+.1} dB")
+                        }
+                    }),
+            )
+            .on_hover_text("This clip's volume (double-click for 0 dB)");
+        let db = if gain.double_clicked() { 0.0 } else { db };
+        if gain.changed() || gain.double_clicked() {
+            let edited = AudioClip {
+                gain: track::db_to_gain(db),
+                ..clip.clone()
+            };
+            self.edit_clip(i, scene, Some(edited.into()), true);
+        }
+        let mut tempo = clip.tempo();
+        let set = |tempo: f64| AudioClip {
+            tempo: Some(tempo.clamp(20.0, 999.0)),
+            ..clip.clone()
+        };
+        let mut new_tempo = None;
+        if ui
+            .add(
+                egui::DragValue::new(&mut tempo)
+                    .range(20.0..=999.0)
+                    .speed(0.1)
+                    .max_decimals(2)
+                    .prefix("Tempo ")
+                    .suffix(" BPM"),
+            )
+            .on_hover_text(
+                "The tempo at which this audio plays at its original speed. At any other song \
+                 tempo it's sped up or slowed down (and its pitch with it) to stay in time.",
+            )
+            .changed()
+        {
+            new_tempo = Some((tempo, true));
+        }
+        if ui
+            .small_button("×2")
+            .on_hover_text("Double the tempo")
+            .clicked()
+        {
+            new_tempo = Some((clip.tempo() * 2.0, false));
+        }
+        if ui
+            .small_button("÷2")
+            .on_hover_text("Halve the tempo")
+            .clicked()
+        {
+            new_tempo = Some((clip.tempo() / 2.0, false));
+        }
+        if ui
+            .small_button("Fit")
+            .on_hover_text(
+                "Set the tempo so the whole recording fills the loop exactly (e.g. a 2-bar \
+                 loop in a 2-bar clip). Set Length first.",
+            )
+            .clicked()
+        {
+            new_tempo = Some((clip.tempo_to_fit(), false));
+        }
+        if let Some((tempo, mergeable)) = new_tempo {
+            self.edit_clip(i, scene, Some(set(tempo).into()), mergeable);
+        }
+    }
+
     /// The clip's name, editable.
     fn name_box(&mut self, ui: &mut egui::Ui, i: usize, scene: usize, clip: &Clip) {
         let mut name = clip.name().to_string();
@@ -832,7 +915,7 @@ fn wave_preview(ui: &mut egui::Ui, clip: &AudioClip, beats_per_bar: u32, playhea
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
     let data = &clip.data;
-    let per_beat = data.samples_per_beat();
+    let per_beat = clip.samples_per_beat();
     let bar = beats_per_bar.max(1) as f64;
     // While recording, show what's there so far plus room to the next bar.
     let length = if clip.is_open() {
@@ -848,7 +931,7 @@ fn wave_preview(ui: &mut egui::Ui, clip: &AudioClip, beats_per_bar: u32, playhea
     let mid = rect.center().y;
     let colour = Color32::from_rgb(230, 170, 100);
     for (x, &p) in peaks.iter().enumerate() {
-        let h = (p.min(1.0) * rect.height() * 0.5).max(0.5);
+        let h = ((p * clip.gain).min(1.0) * rect.height() * 0.5).max(0.5);
         let x = rect.left() + x as f32 + 0.5;
         painter.vline(x, (mid - h)..=(mid + h), Stroke::new(1.0, colour));
     }

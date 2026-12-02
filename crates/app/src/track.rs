@@ -698,9 +698,9 @@ mod tests {
         let data = AudioData::from_samples(&[0.1, 0.2, 0.3], 48_000.0, 100.0);
         t.clips[5] = Some(
             AudioClip {
-                name: "Take 3".into(),
-                data,
-                length: 4.0,
+                gain: 0.5,
+                tempo: Some(90.0),
+                ..AudioClip::new("Take 3", data, 4.0)
             }
             .into(),
         );
@@ -728,10 +728,13 @@ mod tests {
             None => panic!("MIDI clip missing"),
         }
         match loaded.clips[5].as_ref().and_then(Clip::as_audio) {
-            Some(a) => assert_eq!(
-                (a.name.as_str(), a.data.len(), a.length),
-                ("Take 3", 3, 4.0)
-            ),
+            Some(a) => {
+                assert_eq!(
+                    (a.name.as_str(), a.data.len(), a.length, a.tempo()),
+                    ("Take 3", 3, 4.0, 90.0)
+                );
+                assert!((a.gain - 0.5).abs() < 1e-5);
+            }
             None => panic!("audio clip missing"),
         }
     }

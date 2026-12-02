@@ -126,6 +126,12 @@ directly). If takes sound late against the beat, raise **Recording offset** unde
 also **Load** (or type the path of) a `.wav` into an empty slot. Audio clips follow the tempo like a
 record: faster tempo = faster and higher.
 
+Select an audio clip to set its **Gain** (dB) and **Tempo**: the tempo at which it plays at its
+original speed (it's set to the song tempo when recorded or loaded). **×2** / **÷2** fix a
+double- or half-time guess, and **Fit** sets the tempo so the whole recording fills the loop
+exactly: load a 2-bar drum loop, set **Length** to 2 bars, click **Fit**, and it plays in time
+with the song.
+
 Try it in WSL without hearing it: `render session --metronome --out renders/session.wav` (stereo,
 with the tracks panned), and
 `render audio-loop --input renders/voice.wav --out renders/audio-loop.wav` (records two bars of

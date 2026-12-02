@@ -63,10 +63,13 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (Clip View editor in progress)
+### Current state (Clip View editor done; next: Arrangement View, milestone 8)
 Clip View plan: (1) piano roll: add/move/resize/delete notes, grid snap, audition, scroll/zoom ✅ (2) velocity
 lane, multi-select (box, Shift-click), undo/redo (Ctrl+Z / Ctrl+Shift+Z), rename clips ✅ (3) audio clip settings:
-gain, original tempo, loop length.
+gain, original tempo, loop length ✅. `AudioClip` has `gain` (linear) and `tempo: Option<f64>` (per clip, so undo
+works; None = `AudioData::bpm`), `AudioClip::new`, `tempo()`, `samples_per_beat()` (playback uses these),
+`tempo_to_fit()` (length·60/seconds); project `ClipData::Audio{bpm (effective), gain_db}`; clip panel: Gain,
+Tempo, ×2, ÷2, Fit; waveform scaled by gain.
 Agreed order (2026-12): milestone 7 (projects: save/load, export), then a **Clip View** editor (piano roll:
 draw/move/resize/delete notes, velocity, loop length; audio clip settings), then the Arrangement View.
 Milestone 7 plan: (1) save/load sets ✅ (2) export a scene to WAV (app) + `render project` (CLI) ✅
