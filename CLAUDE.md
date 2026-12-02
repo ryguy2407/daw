@@ -66,21 +66,30 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (milestone 6 in progress: mixer and effects)
 Milestone 5 (Session View) is done; grid controllers are untested on hardware so far.
 Milestone 6 plan: (1) stereo mixer: pan, solo, master ✅ (2) `Effect` trait + per-track effect chain +
-filter, distortion/bitcrush + `render effect` (3) delay + reverb (4) sends/returns (2 return tracks)
+filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb (tempo sync for delay and filter LFO) (4) sends/returns (2 return tracks)
 (5) mixer polish: peak hold, clip lights.
 
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
   at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
-  `Svf` (Cytomic TPT `lowpass` + unity-peak `bandpass`; `tick(x, &SvfCoeffs)` for fixed filters; state flushed
-  to 0 below 1e-15 — denormals made the always-running vocoder bank 15x slower), `EnvFollower`, `Bitcrusher`
+  `Svf` (Cytomic TPT `lowpass` + unity-peak `bandpass` + `highpass`; `tick(x, &SvfCoeffs)` for fixed filters,
+  `tick_all` → `SvfOut{low,band,high}`, `SvfCoeffs::k_for_resonance`; state flushed
+  to 0 below 1e-15 — denormals made the always-running vocoder bank 15x slower), `Shaper` + `Shape`
+  (Soft tanh / Hard clip / Fold sine / Fuzz biased tanh, first-order ADAA anti-aliasing computed in f64), `EnvFollower`, `Bitcrusher`
   (bits + sample-and-hold rate), `BlepOsc` also does `Waveform::Pulse(width)` (DC-centred), `Smoother` (exp, `set_time`), `Glide` (linear,
   arrives exactly on time: portamento), `FmOperator` (phase-mod sine + averaged feedback), `Noise` (xorshift
   white), `DcBlocker` (10 Hz one-pole HP; FM at integer ratios makes DC), `PitchDetector` (YIN on a
   low-passed, decimated ~12 kHz copy; fixed buffers; estimate every ~5 ms; `None` for silence/noise),
   `Click` (1 ms fade-in sine blip, metronome), `Scale` (12-bit note mask) + `Quantizer` (snap to scale with hysteresis), `StreamResampler` (live linear
   rate conversion), `midi_to_hz`/`hz_to_midi`.
-- `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`),
-  `Preset` (key→value pairs, unspecified = default), `apply_preset`; `ParamDef::{to_normalized,from_normalized,format}`;
+- `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`,
+  `ParamDef::new` const), `Preset` (key→value pairs, unspecified = default), `apply_preset`, `preset_values`;
+  `effect`: `Effect` trait (stereo in place: `process(left, right)`, params/set_param/reset), `apply_effect_preset`,
+  `EffectChain` (fixed `[Option<Slot>; MAX_EFFECTS=8]` filled from the front: insert/remove/move by rotating, no
+  alloc; bypass crossfades ~10 ms via a wet `Smoother`, settled-off effects aren't run). Each host track: mono
+  instrument+clips+monitor → copied to L/R → `effects.process` → strip (volume/pan). Commands `InsertEffect/
+  RemoveEffect/MoveEffect/SetEffectParam/SetEffectEnabled`, `Garbage::Effect`; `ClearTrack` empties the chain,
+  Panic resets effects; tracks with effects are never skipped as idle (tails); `Host::insert_effect/
+  set_effect_param/set_effect_enabled` for setting up; `ParamDef::{to_normalized,from_normalized,format}`;
   `host::Host` (audio-thread side: `MAX_TRACKS` (16) pre-made track slots, each an optional `Box<dyn Instrument>` +
   smoothed volume/mute, summed into a mono mix; drains `Command`s from `HostShared.commands`
   (crossbeam `ArrayQueue`, multi-producer: UI + MIDI). Track-specific commands carry `track` (slot index);
@@ -129,6 +138,13 @@ filter, distortion/bitcrush + `render effect` (3) delay + reverb (4) sends/retur
   instrument; `Command::{Play, Stop, SetTempo, SetBeatsPerBar, SetMetronome}`; `HostShared.{playing, beat}`
   for display; `AtomicF64`); `wav` (read/`read_mono` WAVs, shared by CLI and app); `preset_file::PresetFile` (JSON: format, instrument, name, params
   key→value; load clamps, fills defaults, reports unknown keys); `AtomicF32`; `TestTone` + `ToneParams` (used by `render tone`).
+- `effects`: registry `EFFECTS: &[EffectInfo]` (id, name, description, `create`, `params` (same as the effect's,
+  so the UI needn't build one), presets); new effect = new file with `pub const INFO` + one entry. `filter`
+  (LP/HP/BP, 12/24 dB (2 SVFs, first flat), resonance, LFO rate/depth (±3 oct)/spread; cutoff smoothed in
+  octaves, coeffs every 16 samples), `distortion` (Shaper + DC blocker + Butterworth tone LP; **level-matched**:
+  200 ms power followers in/out, gain = sqrt ratio clamped 0.01..4, + floor so silence = 1; mix, output),
+  `bitcrush` (dsp `Bitcrusher` per side, bits/rate/mix). Tests: presets valid, finite at any block size,
+  silence in → silence out.
 - `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
   New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
   2 detuned osc → SVF with filter env → amp ADSR; voice steal = retrigger in place (phase/filter/level continuous).
@@ -153,7 +169,9 @@ filter, distortion/bitcrush + `render effect` (3) delay + reverb (4) sends/retur
   playing, Z/X octave), `presets.rs` (user presets in `directories` data dir `presets/<instrument>/*.json`),
   `platform.rs` (all `#[cfg]` OS-specific code, e.g. open folder), `transport.rs` (top bar: play/stop + space,
   BPM drag + tap tempo, beats/bar, metronome, bar.beat + beat lights; re-sent with `apply` when a new Host starts), `track.rs` (`TrackUi`: one track's instrument, preset/knob values,
-  clips (`SCENES` = 8 shown), volume dB, pan, mute, solo (Ctrl-click = exclusive), stereo meter
+  clips (`SCENES` = 8 shown), volume dB, pan, mute, solo (Ctrl-click = exclusive), effects (`fx.rs`: `EffectUi` (info, values,
+  enabled, preset) shown under the instrument (`editor_ui` = `instrument_ui` + `effects_ui`), On/Off, preset,
+  knobs, ▲▼ ✕, + Effect; commands only sent while a device is open, `set_up` rebuilds the chain), stereo meter
   (`read_peaks`, `meter`, `volume_box`, `pan_box` helpers; master volume + meter under the scene column); `set_up` rebuilds it all on a new Host), `ui.rs`
   (collapsible device/MIDI/input setup, then the grid, clip panel and selected track's editor) with child
   module `ui/session.rs` (clip grid: track columns of painted clip cells (green = playing + progress, flashing =
@@ -180,7 +198,10 @@ filter, distortion/bitcrush + `render effect` (3) delay + reverb (4) sends/retur
   `input.rs`, padded to full length; demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
   timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
   "ends silent" check), `render session [--bpm --metronome]` (`session.rs`: 4 tracks of example
-  clips, panned, 3 scenes launched just before bar lines, stop all; **stereo** WAV, prints L/R balance), `render audio-loop --input v.wav` (`audio_loop.rs`:
+  clips, panned, 3 scenes launched just before bar lines, stop all; **stereo** WAV, prints L/R balance), `render effect <id> [--preset P|all] [--midi] [--input wav]` (`effect.rs`: demo pattern on the
+  subtractive synth (or input on an audio track) through the effect on track 0, stereo; also writes `-dry.wav`
+  / `dry.wav`; prints level change, CPU of the effect alone, runs checks; CI renders all presets),
+  `render audio-loop --input v.wav` (`audio_loop.rs`:
   records 2 bars of input into an audio clip over the Bass clip, checks the take equals the input sample for
   sample, loops it 3x), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
   lands within half a sample of its beat), `render demo-midi --out x.mid`, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables

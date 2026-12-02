@@ -1,5 +1,6 @@
 mod audio;
 mod controller;
+mod fx;
 mod input;
 mod keys;
 mod knob;

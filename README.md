@@ -11,7 +11,7 @@ A personal, Ableton Live–style DAW written in Rust. See `CLAUDE.md` for the de
 | `crates/app` | The `daw` program: egui window + cpal audio output |
 | `crates/render-cli` | The `render` program: offline rendering to WAV + automatic checks |
 | `crates/instruments` | Built-in instruments + registry |
-| `crates/effects` | Placeholder for now |
+| `crates/effects` | Built-in effects (filter, distortion, bitcrush) + registry |
 
 ## Linux / WSL (Ubuntu)
 
@@ -71,6 +71,8 @@ cargo run --release -p render-cli -- instrument vocoder --preset all --input ren
 cargo run --release -p render-cli -- instrument <id> --input voice.wav --out renders/robot.wav  # WAV as "mic" input
 cargo run -p render-cli -- metronome --bpm 120 --bars 4 --out renders/metronome.wav   # transport + click timing check
 cargo run --release -p render-cli -- session --metronome --out renders/session.wav    # scripted clips + scenes
+cargo run --release -p render-cli -- effect filter --preset all --out renders/fx-filter   # + dry.wav to compare
+cargo run --release -p render-cli -- effect bitcrush --preset "Broken Toy" --input renders/voice.wav --out renders/toy.wav
 cargo run -p render-cli -- check renders/tone.wav
 cargo run -p app --example list_devices   # diagnose audio devices (outputs, then records 1 s from the mic)
 cargo test -p app -- --ignored --nocapture  # live mic -> engine test (needs a mic)
@@ -143,6 +145,25 @@ Under each track: a stereo level meter, the volume in dB and the pan (**50L** �
 drag them, double-click to reset), **Mute**, and **Solo** (only soloed tracks are heard;
 Ctrl-click solos just that one). **Master** under the scenes sets the overall volume. **✕**
 removes a track, and **+ Track** adds one (up to 16). **Panic** silences every track.
+
+## Effects
+
+Under the selected track's instrument, **+ Effect** adds an effect to the end of its chain. The
+sound goes through the effects top to bottom, then the track's volume and pan. Each effect has
+**On/Off** (bypass), a preset menu, its knobs, **▲ ▼** to change the order and **✕** to remove it.
+Up to 8 per track; audio tracks have them too.
+
+- **Filter:** low-, high- or band-pass, 12 or 24 dB slope, resonance, and an LFO that sweeps
+  the cutoff (Spread offsets the right side for a moving stereo sweep). Presets: Dark, Thin,
+  Telephone, Wobble, Slow Sweep.
+- **Distortion:** Soft (tube-like), Hard (clipping), Fold (wavefolder) or Fuzz, with Drive,
+  Tone and Mix. Level-matched, so Drive changes the character rather than the volume; Output
+  trims it. Presets: Warm Drive, Fuzz Box, Hard Clip, Wavefolder, Parallel Crunch.
+- **Bitcrush:** fewer bits and a lower sample rate. Presets: 8-bit Console, Lo-fi Sampler,
+  Broken Toy, Subtle Grit.
+
+`render effect <id>` plays the demo pattern (or `--input` audio) through an effect and also
+writes the dry version to compare.
 
 ## Presets
 

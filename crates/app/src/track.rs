@@ -8,6 +8,7 @@ use eframe::egui;
 use engine::{AtomicF32, Clip, Command, Host, HostShared};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
+use crate::fx::EffectUi;
 use crate::knob::knob;
 use crate::platform;
 use crate::presets::{self, UserPreset};
@@ -53,6 +54,8 @@ pub struct TrackUi {
     pub solo: bool,
     /// Meter levels shown, [left, right].
     pub level: [f32; 2],
+    /// The effect chain, in order.
+    pub effects: Vec<EffectUi>,
 }
 
 impl TrackUi {
@@ -74,6 +77,7 @@ impl TrackUi {
             muted: false,
             solo: false,
             level: [0.0; 2],
+            effects: Vec::new(),
         };
         t.reset_values();
         t.refresh_user_presets();
@@ -101,6 +105,11 @@ impl TrackUi {
         host.set_track_pan(self.slot, self.pan);
         host.set_track_mute(self.slot, self.muted);
         host.set_track_solo(self.slot, self.solo);
+        for (i, fx) in self.effects.iter().enumerate() {
+            // (Can't fail: the UI never holds more than the engine has room for.)
+            let _ = host.insert_effect(self.slot, i, fx.build(sample_rate));
+            host.set_effect_enabled(self.slot, i, fx.enabled);
+        }
         for (scene, clip) in self.clips.iter().enumerate() {
             if let Some(clip) = clip {
                 host.set_clip(self.slot, scene, Some(Box::new(clip.clone())));
@@ -323,7 +332,16 @@ impl TrackUi {
     }
 
     /// The selected track's editor: instrument and preset pickers, then the knobs.
+    /// The selected track's editor: its instrument, then its effects.
     pub fn editor_ui(&mut self, ui: &mut egui::Ui, shared: &HostShared, sample_rate: Option<f32>) {
+        self.instrument_ui(ui, shared, sample_rate);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.strong("Effects");
+        self.effects_ui(ui, shared, sample_rate);
+    }
+
+    fn instrument_ui(&mut self, ui: &mut egui::Ui, shared: &HostShared, sample_rate: Option<f32>) {
         let mut new_instrument = None;
         let mut new_preset = None;
         let mut make_audio = false;
