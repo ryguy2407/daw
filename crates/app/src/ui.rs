@@ -233,6 +233,7 @@ impl DawApp {
                 // settings again.
                 self.input.apply(&self.shared, Some(out.sample_rate));
                 self.transport.apply(&self.shared);
+                self.send_loop();
                 for t in &self.tracks {
                     t.send_settings(&self.shared);
                 }

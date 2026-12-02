@@ -58,6 +58,7 @@ impl DawApp {
             ..Project::default()
         };
         self.transport.save_to(&mut p);
+        self.arrangement.save_to(&mut p);
         (p, warnings)
     }
 
@@ -345,6 +346,8 @@ impl DawApp {
         self.history.clear();
         // The timeline view starts at the top (and stays the view it was).
         self.arrangement.reset();
+        self.arrangement.load_from(p);
+        self.send_loop();
         self.transport.start = 0.0;
         // Carry on numbering recordings after the set's own "Take n" clips.
         self.takes = self

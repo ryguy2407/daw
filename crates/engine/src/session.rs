@@ -228,6 +228,17 @@ impl ClipPlayer {
         self.switch = None;
     }
 
+    /// The song position jumped by `delta` beats (the loop went round): move the clip's
+    /// timing with it, so it plays on without a hiccup.
+    pub fn shift(&mut self, delta: f64) {
+        if let Some(p) = self.playing.as_mut() {
+            p.start += delta;
+        }
+        if let Some(p) = self.pending.as_mut() {
+            p.at += delta;
+        }
+    }
+
     /// Nothing playing or fading: no audio to make.
     pub fn is_idle(&self) -> bool {
         self.playing.is_none() && self.fade.is_none() && self.switch.is_none()

@@ -17,7 +17,10 @@ use crate::track::SCENES;
 
 /// Width of the track names on the left.
 const HEADER_W: f32 = 110.0;
-const RULER_H: f32 = 20.0;
+const RULER_H: f32 = 28.0;
+/// The strip along the top of the ruler where the loop is drawn and dragged.
+const LOOP_H: f32 = 9.0;
+const LOOP_ON: Color32 = Color32::from_rgb(220, 140, 40);
 const LANE_H: f32 = 44.0;
 /// How close to a clip's edge (pixels) grabs the edge instead of the clip.
 const EDGE_PX: f32 = 6.0;
@@ -35,6 +38,17 @@ enum Part {
     Body,
     /// The right edge: shorten, or lengthen (the clip loops).
     End,
+}
+
+/// What a drag in the loop strip changes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LoopDrag {
+    Start,
+    End,
+    /// The whole loop, grabbed at this song position (with the loop as it was).
+    Move(f64, f64, f64),
+    /// A new loop from here.
+    New(f64),
 }
 
 /// A clip being dragged.
@@ -65,6 +79,11 @@ pub struct ArrangementView {
     marker_drag: bool,
     /// What was right-clicked: (index into tracks, song position, clip under it).
     menu: Option<(usize, f64, Option<usize>)>,
+    /// The loop (beats) and whether it's on.
+    pub loop_start: f64,
+    pub loop_end: f64,
+    pub loop_on: bool,
+    loop_drag: Option<LoopDrag>,
     /// The timeline was clicked last (not the piano roll): Delete and Ctrl+D act on
     /// the selected clip.
     focused: bool,
@@ -81,6 +100,10 @@ impl Default for ArrangementView {
             drag: None,
             marker_drag: false,
             menu: None,
+            loop_start: 0.0,
+            loop_end: 16.0,
+            loop_on: false,
+            loop_drag: None,
             focused: false,
         }
     }
@@ -93,6 +116,20 @@ impl ArrangementView {
             shown: self.shown,
             ..Self::default()
         };
+    }
+
+    pub fn save_to(&self, p: &mut project::Project) {
+        p.loop_start = self.loop_start;
+        p.loop_end = self.loop_end;
+        p.loop_on = self.loop_on;
+    }
+
+    pub fn load_from(&mut self, p: &project::Project) {
+        if p.loop_start.is_finite() && p.loop_end.is_finite() && p.loop_end > p.loop_start {
+            self.loop_start = p.loop_start.max(0.0);
+            self.loop_end = p.loop_end;
+        }
+        self.loop_on = p.loop_on;
     }
 }
 
@@ -262,6 +299,25 @@ impl DawApp {
         self.arrangement.selected = Some((self.tracks[i].slot, at));
     }
 
+    /// Tell the engine about the loop.
+    pub(super) fn send_loop(&self) {
+        let a = &self.arrangement;
+        self.shared.send(Command::SetLoop(
+            a.loop_on.then_some((a.loop_start, a.loop_end)),
+        ));
+    }
+
+    /// Loop the selected clip (Ctrl+L).
+    fn loop_selection(&mut self) {
+        if let Some((i, index)) = self.selected_placement() {
+            let p = &self.tracks[i].arrangement[index];
+            self.arrangement.loop_start = p.start;
+            self.arrangement.loop_end = p.end();
+            self.arrangement.loop_on = true;
+            self.send_loop();
+        }
+    }
+
     /// Set where Play starts (and jump there if playing).
     fn set_marker(&mut self, beat: f64, jump: bool) {
         self.arrangement.marker = beat.max(0.0);
@@ -302,6 +358,19 @@ impl DawApp {
                 self.shared.send(Command::BackToArrangement);
             }
             ui.separator();
+            let lp = egui::Button::selectable(self.arrangement.loop_on, "⟲ Loop");
+            if ui
+                .add(lp)
+                .on_hover_text(
+                    "Play the stretch marked along the top of the ruler over and over. \
+                     Drag there to mark it (or Ctrl+L: loop the selected clip).",
+                )
+                .clicked()
+            {
+                self.arrangement.loop_on = !self.arrangement.loop_on;
+                self.send_loop();
+            }
+            ui.separator();
             ui.label("Add scene at the end:");
             for scene in 0..SCENES {
                 if self.tracks.iter().any(|t| t.clips[scene].is_some())
@@ -326,8 +395,9 @@ impl DawApp {
         });
         ui.weak(
             "Right-click a lane to add clips · drag clips to move, their edges to trim or \
-             loop · Alt: no snap · Ctrl+D duplicate · Del delete · Ctrl+wheel zoom · \
-             Shift+wheel scroll · click the ruler to set where Play starts",
+             loop · Alt: no snap · Ctrl+D duplicate · Del delete · Ctrl+L loop it · Ctrl+wheel \
+             zoom · Shift+wheel scroll · click the ruler to set where Play starts, drag along \
+             its top to mark a loop",
         );
     }
 
@@ -403,9 +473,53 @@ impl DawApp {
             }
         }
 
-        // Ruler: press or drag to move the start marker.
-        if primary_pressed && ruler_resp.is_pointer_button_down_on() {
-            self.arrangement.marker_drag = true;
+        // Ruler: press or drag to move the start marker; along its top, the loop.
+        let in_loop_strip = |y: f32| y < ruler.top() + LOOP_H + 2.0;
+        if primary_pressed
+            && ruler_resp.is_pointer_button_down_on()
+            && let Some(p) = ruler_resp.interact_pointer_pos()
+        {
+            if in_loop_strip(p.y) {
+                let a = &self.arrangement;
+                let beat = beat_at(p.x);
+                let (xs, xe) = (x_at(a.loop_start), x_at(a.loop_end));
+                self.arrangement.loop_drag = Some(if (p.x - xs).abs() <= EDGE_PX {
+                    LoopDrag::Start
+                } else if (p.x - xe).abs() <= EDGE_PX {
+                    LoopDrag::End
+                } else if p.x > xs && p.x < xe {
+                    LoopDrag::Move(beat, a.loop_start, a.loop_end)
+                } else {
+                    LoopDrag::New(snap(beat, grid).max(0.0))
+                });
+            } else {
+                self.arrangement.marker_drag = true;
+            }
+        }
+        if let Some(drag) = self.arrangement.loop_drag {
+            let min = grid.unwrap_or(MIN_LENGTH);
+            if let Some(p) = ruler_resp.interact_pointer_pos() {
+                let beat = snap(beat_at(p.x), grid).max(0.0);
+                let a = &mut self.arrangement;
+                match drag {
+                    LoopDrag::Start => a.loop_start = beat.min(a.loop_end - min),
+                    LoopDrag::End => a.loop_end = beat.max(a.loop_start + min),
+                    LoopDrag::Move(grab, s, e) => {
+                        let delta = snap(s + beat_at(p.x) - grab, grid).max(0.0) - s;
+                        (a.loop_start, a.loop_end) = (s + delta, e + delta);
+                    }
+                    LoopDrag::New(from) => {
+                        if (beat - from).abs() >= min {
+                            (a.loop_start, a.loop_end) = (from.min(beat), from.max(beat));
+                            a.loop_on = true;
+                        }
+                    }
+                }
+            }
+            if !primary_down {
+                self.arrangement.loop_drag = None;
+                self.send_loop();
+            }
         }
         if self.arrangement.marker_drag {
             if let Some(p) = ruler_resp.interact_pointer_pos() {
@@ -542,13 +656,17 @@ impl DawApp {
         // Keys: Delete, Ctrl+D, Esc.
         let typing = ui.ctx().memory(|m| m.focused().is_some());
         if !typing && self.arrangement.drag.is_none() && self.arrangement.focused {
-            let (del, dup, esc) = ui.input_mut(|i| {
+            let (del, dup, esc, lp) = ui.input_mut(|i| {
                 (
                     i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::D),
                     i.key_pressed(egui::Key::Escape),
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::L),
                 )
             });
+            if lp {
+                self.loop_selection();
+            }
             if let Some((i, index)) = self.selected_placement() {
                 if del {
                     self.delete_placement(i, index);
@@ -615,7 +733,7 @@ impl DawApp {
                         Stroke::new(1.0, text),
                     );
                     painter.text(
-                        pos2(x + 3.0, ruler.top() + 2.0),
+                        pos2(x + 3.0, ruler.top() + LOOP_H + 2.0),
                         egui::Align2::LEFT_TOP,
                         format!("{}", bar_no + 1),
                         egui::FontId::proportional(11.0),
@@ -680,6 +798,29 @@ impl DawApp {
                 Rect::from_min_max(pos2(lanes.left(), top), pos2(lanes.right(), top + LANE_H));
             let wrong = (!fits(self.tracks[*to].audio, &p.clip)).then_some(WRONG_TRACK);
             draw_placement(&lane_painter, row, p, &x_at, true, true, wrong);
+        }
+        // The loop: a bar along the top of the ruler, and a tint over the lanes.
+        {
+            let a = &self.arrangement;
+            let (xs, xe) = (x_at(a.loop_start).max(ruler.left()), x_at(a.loop_end));
+            if xe > ruler.left() {
+                let strip =
+                    Rect::from_min_max(pos2(xs, ruler.top() + 1.0), pos2(xe, ruler.top() + LOOP_H));
+                let colour = if a.loop_on {
+                    LOOP_ON
+                } else {
+                    Color32::from_gray(90)
+                };
+                painter.rect_filled(strip, 2.0, colour);
+                if a.loop_on {
+                    let tint = Rect::from_x_y_ranges(xs..=xe, lanes.y_range());
+                    lane_painter.rect_filled(
+                        tint,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(220, 140, 40, 18),
+                    );
+                }
+            }
         }
         // Start marker and playhead.
         let mx = x_at(self.arrangement.marker);

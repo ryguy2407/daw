@@ -49,6 +49,10 @@ pub struct Project {
     /// Length of new recordings in bars (None = free).
     pub record_bars: Option<u32>,
     pub master_volume_db: f32,
+    /// The Arrangement View loop (beats) and whether it's on.
+    pub loop_start: f64,
+    pub loop_end: f64,
+    pub loop_on: bool,
     pub tracks: Vec<Track>,
     pub returns: Vec<Return>,
 }
@@ -64,6 +68,9 @@ impl Default for Project {
             count_in: 1,
             record_bars: None,
             master_volume_db: 0.0,
+            loop_start: 0.0,
+            loop_end: 16.0,
+            loop_on: false,
             tracks: Vec::new(),
             returns: Vec::new(),
         }

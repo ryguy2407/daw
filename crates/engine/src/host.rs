@@ -147,6 +147,9 @@ pub enum Command {
     /// Stop every track's clip at the next quantise boundary.
     StopAllClips,
     SetLaunchQuantize(Quantize),
+    /// Loop the song between two positions (beats), or None for no loop. Playing up to
+    /// the end jumps back to the start (not while recording into a clip).
+    SetLoop(Option<(f64, f64)>),
     /// Replace a track's Arrangement View timeline (None = empty it). The old one
     /// comes back as garbage.
     SetLane {
@@ -350,6 +353,8 @@ pub struct Host {
     /// One track's clip note events for one chunk.
     events: EventBuf,
     launch_quantize: Quantize,
+    /// The song loop (start, end) in beats.
+    loop_region: Option<(f64, f64)>,
     recorder: Option<Recorder>,
     /// Audio being recorded (lives a little past the recorder: see `AudioTake`).
     audio_take: Option<AudioTake>,
@@ -395,6 +400,7 @@ impl Host {
             scratch_r: vec![0.0; MAX_BLOCK],
             events: EventBuf::new(),
             launch_quantize: Quantize::Bars(1),
+            loop_region: None,
             recorder: None,
             audio_take: None,
             input_latency: 0,
@@ -1011,6 +1017,11 @@ impl Host {
                     }
                 }
                 Command::SetLaunchQuantize(q) => self.launch_quantize = q,
+                Command::SetLoop(region) => {
+                    self.loop_region = region.filter(|(s, e)| {
+                        s.is_finite() && e.is_finite() && *s >= 0.0 && e - s >= 1.0 / 16.0
+                    });
+                }
                 Command::SetLane { track, lane } => {
                     if let Some(old) = self.set_lane(track, lane) {
                         self.throw_away(Garbage::Lane(old));
@@ -1172,7 +1183,66 @@ impl Host {
     pub fn process_with_input(&mut self, input: &[f32], out: &mut [f32], channels: usize) {
         self.handle_commands();
         let channels = channels.max(1);
-        for (i, chunk) in out.chunks_mut(MAX_BLOCK * channels).enumerate() {
+        let total = out.len() / channels;
+        let mut pos = 0;
+        while pos < total {
+            // Chunks of at most MAX_BLOCK, cut short where the loop goes round, so it
+            // jumps back on the exact sample.
+            let mut frames = (total - pos).min(MAX_BLOCK);
+            let to_loop_end = self.frames_to_loop_end();
+            if let Some(n) = to_loop_end {
+                frames = frames.min(n);
+            }
+            let part = if input.is_empty() {
+                &[][..]
+            } else {
+                &input[pos.min(input.len())..(pos + frames).min(input.len())]
+            };
+            let chunk = &mut out[pos * channels..(pos + frames) * channels];
+            self.render_chunk(part, !input.is_empty(), chunk, channels);
+            pos += frames;
+            if to_loop_end == Some(frames) {
+                self.loop_back();
+            }
+        }
+        self.publish_state();
+    }
+
+    /// Samples until the playhead reaches the end of the loop (None: not looping).
+    /// Not while recording into a clip (recordings count in song positions).
+    fn frames_to_loop_end(&self) -> Option<usize> {
+        let (_, end) = self.loop_region?;
+        let beat = self.transport.beat();
+        if !self.transport.playing()
+            || beat >= end
+            || self.recorder.is_some()
+            || self.audio_take.is_some()
+        {
+            return None;
+        }
+        let per = self.transport.beats_per_sample();
+        Some(((end - beat) / per - 1e-9).ceil().max(1.0) as usize)
+    }
+
+    /// The playhead reached the loop end: carry on from the loop start. Timeline notes
+    /// are released and audio fades; session clips play on as if nothing happened.
+    fn loop_back(&mut self) {
+        let Some((start, end)) = self.loop_region else {
+            return;
+        };
+        let beat = self.transport.beat();
+        self.leave_timelines();
+        for t in &mut self.tracks {
+            t.player.shift(start - end);
+        }
+        // (Keeping the fraction of a sample it went past the end.)
+        self.transport.play_from(start + (beat - end));
+    }
+
+    /// Render one chunk (at most `MAX_BLOCK` frames). `input` is its part of the input
+    /// audio (padded with silence if short) if `has_input`.
+    fn render_chunk(&mut self, input: &[f32], has_input: bool, chunk: &mut [f32], channels: usize) {
+        {
             let frames = chunk.len() / channels;
             // A recording whose end has come: finish it (the clip already loops there).
             // Done first, before the scratch buffers below are borrowed.
@@ -1181,11 +1251,10 @@ impl Host {
             {
                 self.finish_recording(end, end);
             }
-            let audio_in: &[f32] = if input.is_empty() {
+            let audio_in: &[f32] = if !has_input {
                 &[]
             } else {
-                let start = (i * MAX_BLOCK).min(input.len());
-                let have = &input[start..(start + frames).min(input.len())];
+                let have = &input[..frames.min(input.len())];
                 let buf = &mut self.in_scratch[..frames];
                 buf[..have.len()].copy_from_slice(have);
                 buf[have.len()..].fill(0.0);
@@ -1362,6 +1431,10 @@ impl Host {
             raise_meter(&self.shared.master_peaks, [peak_l, peak_r]);
             write_frames(chunk, channels, mix_l, mix_r);
         }
+    }
+
+    /// Tell the UI where things are (once per buffer).
+    fn publish_state(&mut self) {
         let mut total = 0;
         for (t, track) in self.tracks.iter().enumerate() {
             let voices = track.instrument.as_ref().map_or(0, |i| i.active_voices());
@@ -2017,6 +2090,66 @@ mod tests {
         host.process(&mut out[..64], 1);
         assert_eq!(out[63], 0.0);
         assert!(matches!(shared.garbage.pop(), Some(Garbage::Lane(_))));
+    }
+
+    fn notes_clip(length: f64, starts: &[f64]) -> MidiClip {
+        let notes = starts
+            .iter()
+            .map(|&start| crate::ClipNote {
+                start,
+                length: 0.5,
+                note: 60,
+                velocity: 1.0,
+            })
+            .collect();
+        MidiClip::new("c", length, notes)
+    }
+
+    /// Samples where the output goes from silent to sounding.
+    fn onsets(out: &[f32]) -> Vec<usize> {
+        (0..out.len())
+            .filter(|&i| out[i] != 0.0 && (i == 0 || out[i - 1] == 0.0))
+            .collect()
+    }
+
+    #[test]
+    fn the_loop_jumps_back_on_the_exact_sample_and_session_clips_play_on() {
+        // Timeline: notes on beats 0 and 3 of a 4-beat clip. Loop the first 2.5 beats:
+        // the note on 3 never comes; beat 0's comes round every 2.5 beats (60 000
+        // samples at 120 BPM).
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        let p = Placement::new(0.0, notes_clip(4.0, &[0.0, 3.0]).into());
+        host.set_lane(0, Some(Box::new(Lane::new(vec![p]))));
+        shared.send(Command::SetLoop(Some((0.0, 2.5))));
+        shared.send(Command::PlayFrom(0.0));
+        let mut out = vec![0.0f32; 8 * 24_000];
+        for block in out.chunks_mut(333) {
+            host.process(block, 1);
+        }
+        assert_eq!(onsets(&out), [0, 60_000, 120_000, 180_000]);
+
+        // A session clip ignores the loop: same sound with or without it.
+        let session = |looped: bool| {
+            let shared = HostShared::new();
+            let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+            host.set_clip(
+                0,
+                0,
+                Some(Box::new(notes_clip(4.0, &[0.0, 1.0, 2.0, 3.0]).into())),
+            );
+            if looped {
+                shared.send(Command::SetLoop(Some((1.0, 2.25))));
+            }
+            shared.send(Command::LaunchClip { track: 0, slot: 0 });
+            let mut out = vec![0.0f32; 8 * 24_000];
+            for block in out.chunks_mut(500) {
+                host.process(block, 1);
+            }
+            assert!(shared.beat.get() < 3.0 || !looped, "it did loop");
+            out
+        };
+        assert_eq!(onsets(&session(true)), onsets(&session(false)));
     }
 
     #[test]
