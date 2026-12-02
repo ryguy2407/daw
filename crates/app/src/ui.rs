@@ -67,6 +67,8 @@ pub struct DawApp {
     roll: crate::piano_roll::PianoRoll,
     /// The Arrangement View (and which view is showing).
     arrangement: arrangement::ArrangementView,
+    /// Tab was pressed (taken from egui's input in `raw_input_hook`): switch views.
+    tab_pressed: bool,
     /// Master volume (dB) and meter levels.
     master_db: f32,
     master_meter: Meter,
@@ -146,6 +148,7 @@ impl DawApp {
             history: Default::default(),
             roll: Default::default(),
             arrangement: Default::default(),
+            tab_pressed: false,
             master_db: 0.0,
             master_meter: Meter::default(),
             current: 0,
@@ -448,8 +451,7 @@ impl DawApp {
 impl DawApp {
     /// Session / Arrangement tabs (Tab switches, unless typing).
     fn view_switch(&mut self, ui: &mut egui::Ui) {
-        let typing = ui.ctx().memory(|m| m.focused().is_some());
-        if !typing && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+        if std::mem::take(&mut self.tab_pressed) {
             self.arrangement.shown = !self.arrangement.shown;
         }
         ui.horizontal(|ui| {
@@ -473,6 +475,30 @@ impl DawApp {
 }
 
 impl eframe::App for DawApp {
+    /// Runs before egui sees the input. egui uses Tab to move between buttons, so
+    /// take it here (unless typing in a text box) to switch views instead.
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if ctx.text_edit_focused() {
+            return;
+        }
+        raw_input.events.retain(|e| match e {
+            egui::Event::Key {
+                key: egui::Key::Tab,
+                pressed,
+                repeat,
+                modifiers,
+                ..
+            } if modifiers.is_none() => {
+                // (Holding Tab down doesn't flip back and forth.)
+                if *pressed && !*repeat {
+                    self.tab_pressed = true;
+                }
+                false
+            }
+            _ => true,
+        });
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.undo_keys(&ctx);
