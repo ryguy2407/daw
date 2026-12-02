@@ -10,6 +10,7 @@
 //!     cargo run -p render-cli -- effect filter --preset Wobble --out wobble.wav
 //!     cargo run -p render-cli -- demo-project --out renders/projects
 //!     cargo run -p render-cli -- project renders/projects/Demo/Demo.dawset --out demo.wav
+//!     cargo run -p render-cli -- project renders/projects/Demo/Demo.dawset --arrangement --out song.wav
 //!     cargo run -p render-cli -- list
 //!     cargo run -p render-cli -- check some.wav
 
@@ -140,6 +141,9 @@ enum Command {
         /// Bars per scene [default: each scene's longest clip].
         #[arg(long, short)]
         bars: Option<u32>,
+        /// Export the Arrangement View timeline instead of scenes.
+        #[arg(long, short, conflicts_with_all = ["scene", "bars"])]
+        arrangement: bool,
         #[arg(long, default_value_t = 48_000)]
         sample_rate: u32,
         /// Output .wav file.
@@ -285,9 +289,10 @@ fn main() -> ExitCode {
             file,
             scene,
             bars,
+            arrangement,
             sample_rate,
             out,
-        } => set::export(&file, scene, bars, sample_rate, &out),
+        } => set::export(&file, scene, bars, arrangement, sample_rate, &out),
         Command::DemoProject { out } => set::write_demo(&out),
         Command::DemoMidi {
             tempo,

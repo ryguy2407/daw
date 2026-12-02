@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use engine::{
-    AudioClip, Clip, Command, Host, HostShared, MAX_RETURNS, MAX_SCENES, MAX_TRACKS, MidiClip,
-    Quantize, return_channel,
+    AudioClip, Clip, Command, Host, HostShared, Lane, MAX_RETURNS, MAX_SCENES, MAX_TRACKS,
+    MidiClip, Placement, Quantize, return_channel,
 };
 
-use crate::{ClipData, Device, Project};
+use crate::{ClipData, Device, Placed, Project};
 
 /// Volume of a track at the bottom of its range is silence.
 pub const MIN_DB: f32 = -60.0;
@@ -69,11 +69,39 @@ impl ClipData {
         }
     }
 
+    /// Loop length in beats.
     pub fn length(&self) -> f64 {
         match self {
             ClipData::Midi { length, .. } | ClipData::Audio { length, .. } => *length,
         }
     }
+}
+
+impl Placed {
+    /// The engine placement (None for audio whose samples weren't loaded).
+    pub fn to_placement(&self) -> Option<Placement> {
+        Some(Placement {
+            start: self.start,
+            length: self.length,
+            offset: self.offset,
+            clip: self.clip.to_clip()?,
+        })
+    }
+
+    pub fn from_placement(p: &Placement) -> Self {
+        Self {
+            start: p.start,
+            length: p.length,
+            offset: p.offset,
+            clip: ClipData::from_clip(&p.clip),
+        }
+    }
+}
+
+/// The engine timeline for a saved one (None if it's empty).
+pub fn lane(placed: &[Placed]) -> Option<Box<Lane>> {
+    let lane = Lane::new(placed.iter().filter_map(Placed::to_placement).collect());
+    (!lane.is_empty()).then(|| Box::new(lane))
 }
 
 /// A new instrument with a saved device's settings (None if there's no such one).
@@ -151,6 +179,7 @@ pub fn build_host(p: &Project, sample_rate: f32) -> (Host, Arc<HostShared>, Vec<
                 host.set_clip(slot, s.scene, Some(Box::new(clip)));
             }
         }
+        host.set_lane(slot, lane(&t.arrangement));
     }
     for (i, r) in p.returns.iter().take(MAX_RETURNS).enumerate() {
         let ch = return_channel(i);
@@ -192,6 +221,15 @@ pub fn used_scenes(p: &Project) -> Vec<usize> {
     scenes
 }
 
+/// Where the arrangement ends (beats): the end of its last clip on any track.
+pub fn arrangement_end(p: &Project) -> f64 {
+    p.tracks
+        .iter()
+        .flat_map(|t| &t.arrangement)
+        .map(|c| c.start + c.length)
+        .fold(0.0, f64::max)
+}
+
 /// Most extra time a render runs on after the last scene, for tails to ring out.
 const MAX_TAIL_SECONDS: f64 = 30.0;
 /// Render quantum (frames), like a sound card's.
@@ -206,15 +244,26 @@ pub struct Rendered {
     pub warnings: Vec<String>,
 }
 
+/// Sample (at `sample_rate`) where song position `beat` falls.
+fn sample_at(p: &Project, sample_rate: u32) -> impl Fn(f64) -> usize {
+    let samples_per_beat = 60.0 / p.tempo.clamp(20.0, 999.0) * sample_rate as f64;
+    move |beat: f64| (beat * samples_per_beat).round().max(0.0) as usize
+}
+
+/// Play the Arrangement View timeline from the start to its end, and return the sound
+/// (the metronome off), carrying on until it has rung out.
+pub fn render_arrangement(p: &Project, sample_rate: u32) -> Rendered {
+    let at = sample_at(p, sample_rate);
+    let end = at(arrangement_end(p));
+    let script = vec![(0, Command::PlayFrom(0.0)), (end, Command::Stop)];
+    run(p, script, end, sample_rate)
+}
+
 /// Play `plan` — (scene, bars) pairs, one after another, each starting on a bar line —
 /// and return the sound (the metronome off), carrying on until it has rung out.
 pub fn render(p: &Project, plan: &[(usize, u32)], sample_rate: u32) -> Rendered {
-    let (mut host, shared, warnings) = build_host(p, sample_rate as f32);
-    shared.send(Command::SetMetronome(false));
-    shared.send(Command::SetLaunchQuantize(Quantize::Bars(1)));
     let per_bar = p.beats_per_bar.max(1) as f64;
-    let samples_per_beat = 60.0 / p.tempo.clamp(20.0, 999.0) * sample_rate as f64;
-    let at = |beat: f64| (beat * samples_per_beat).round() as usize;
+    let at = sample_at(p, sample_rate);
     // Launch each scene just before its bar line (launches wait for the next bar),
     // and stop everything just before the end.
     let early = (per_bar / 2.0).min(1.0);
@@ -228,7 +277,15 @@ pub fn render(p: &Project, plan: &[(usize, u32)], sample_rate: u32) -> Rendered 
     }
     let end = at(bar * per_bar);
     script.push((at(bar * per_bar - early), Command::StopAllClips));
+    run(p, script, end, sample_rate)
+}
 
+/// Render `p`, sending each scripted command at its sample, until `end` and then on
+/// until the sound has rung out.
+fn run(p: &Project, mut script: Vec<(usize, Command)>, end: usize, sample_rate: u32) -> Rendered {
+    let (mut host, shared, warnings) = build_host(p, sample_rate as f32);
+    shared.send(Command::SetMetronome(false));
+    shared.send(Command::SetLaunchQuantize(Quantize::Bars(1)));
     let ring_out = sample_rate as usize; // a whole second of quiet
     let most = end + (MAX_TAIL_SECONDS * sample_rate as f64) as usize;
     let min_tail = end + sample_rate as usize / 2;
@@ -269,7 +326,7 @@ pub fn render(p: &Project, plan: &[(usize, u32)], sample_rate: u32) -> Rendered 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Slot, Track};
+    use crate::{Placed, Slot, Track};
     use engine::ClipNote;
 
     fn note(start: f64) -> ClipNote {
@@ -294,6 +351,51 @@ mod tests {
             id: "subtractive".into(),
             ..Device::default()
         })
+    }
+
+    /// Times (seconds) where sound starts after at least 50 ms of silence.
+    fn onsets(r: &Rendered) -> Vec<f64> {
+        let left: Vec<f32> = r.audio.iter().step_by(2).copied().collect();
+        (1..left.len())
+            .filter(|&i| {
+                left[i].abs() > 1e-3 && left[i - 2400.min(i)..i].iter().all(|s| s.abs() < 1e-3)
+            })
+            .map(|i| i as f64 / 48_000.0)
+            .collect()
+    }
+
+    #[test]
+    fn the_arrangement_renders_from_the_start_to_its_last_clip() {
+        // A 1-bar clip with a note on beat 0, placed at bar 2 for 2 bars (it repeats),
+        // on a timeline whose session slot holds something else entirely.
+        let project = Project {
+            tracks: vec![Track {
+                instrument: synth(),
+                clips: vec![Slot {
+                    scene: 0,
+                    clip: midi(4.0, vec![note(1.0)]),
+                }],
+                arrangement: vec![Placed {
+                    start: 4.0,
+                    length: 8.0,
+                    offset: 0.0,
+                    clip: midi(4.0, vec![note(0.0)]),
+                }],
+                ..Track::default()
+            }],
+            ..Project::default()
+        };
+        assert_eq!(arrangement_end(&project), 12.0);
+        let r = render_arrangement(&project, 48_000);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        // 120 BPM: bar 2 starts at 2 s, its repeat at 4 s; the song ends at 6 s.
+        let got = onsets(&r);
+        assert_eq!(got.len(), 2, "{got:?}");
+        for (got, want) in got.iter().zip([2.0, 4.0]) {
+            assert!((got - want).abs() < 0.002, "{got}");
+        }
+        let seconds = r.audio.len() as f64 / 2.0 / 48_000.0;
+        assert!((6.5..9.0).contains(&seconds), "{seconds}");
     }
 
     #[test]
@@ -321,14 +423,8 @@ mod tests {
         assert_eq!(scene_bars(&project, 0), 1);
         let r = render(&project, &[(0, 2), (2, 1)], 48_000);
         assert!(r.warnings.is_empty(), "{:?}", r.warnings);
-        let left: Vec<f32> = r.audio.iter().step_by(2).copied().collect();
         // Where notes start: the first sound after silence.
-        let onsets: Vec<f64> = (1..left.len())
-            .filter(|&i| {
-                left[i].abs() > 1e-3 && left[i - 2400.min(i)..i].iter().all(|s| s.abs() < 1e-3)
-            })
-            .map(|i| i as f64 / 48_000.0)
-            .collect();
+        let onsets = onsets(&r);
         // Scene 0 at 0 s and again at 2 s (its second loop); scene 2's note on beat 2
         // of bar 3 = 4 s + 1 s.
         assert_eq!(onsets.len(), 3, "{onsets:?}");

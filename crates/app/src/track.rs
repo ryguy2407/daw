@@ -5,7 +5,7 @@
 //! changed by sending commands (tagged with the track's engine `slot`).
 
 use eframe::egui;
-use engine::{Clip, Command, Host, HostShared, MAX_RETURNS};
+use engine::{Clip, Command, Host, HostShared, Lane, MAX_RETURNS, Placement};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::fx::EffectUi;
@@ -44,6 +44,8 @@ pub struct TrackUi {
     /// The clips in this track's slots (the UI's copy; the engine has its own, though
     /// audio clips share their samples).
     pub clips: Vec<Option<Clip>>,
+    /// The Arrangement View timeline (the UI's copy), sorted by start.
+    pub arrangement: Vec<Placement>,
     /// An audio track: no instrument; ● Rec records the audio input.
     pub audio: bool,
     /// Hear the input through this track (audio tracks).
@@ -72,6 +74,7 @@ impl TrackUi {
             preset_messages: Vec::new(),
             save_name: None,
             clips: vec![None; SCENES],
+            arrangement: Vec::new(),
             audio: false,
             monitor: false,
             volume_db: 0.0,
@@ -121,6 +124,12 @@ impl TrackUi {
                 host.set_clip(self.slot, scene, Some(Box::new(clip.clone())));
             }
         }
+        host.set_lane(self.slot, self.lane());
+    }
+
+    /// The engine's copy of the timeline (None if it's empty).
+    fn lane(&self) -> Option<Box<Lane>> {
+        (!self.arrangement.is_empty()).then(|| Box::new(Lane::new(self.arrangement.clone())))
     }
 
     /// Settings that are sent as commands even to a fresh host.
@@ -507,6 +516,11 @@ impl TrackUi {
             sends_db: self.sends_db.to_vec(),
             effects: self.effects.iter().map(EffectUi::to_device).collect(),
             clips,
+            arrangement: self
+                .arrangement
+                .iter()
+                .map(project::Placed::from_placement)
+                .collect(),
         }
     }
 
@@ -561,6 +575,14 @@ impl TrackUi {
             }
             track.clips[s.scene] = s.clip.to_clip();
         }
+        track.arrangement = t
+            .arrangement
+            .iter()
+            .filter_map(project::Placed::to_placement)
+            .collect();
+        track
+            .arrangement
+            .sort_by(|a, b| a.start.total_cmp(&b.start));
         track
     }
 
@@ -704,6 +726,13 @@ mod tests {
             }
             .into(),
         );
+        // On the timeline: the riff at bar 3, starting a beat in, for 6 beats.
+        t.arrangement.push(Placement {
+            start: 8.0,
+            length: 6.0,
+            offset: 1.0,
+            clip: t.clips[2].clone().unwrap(),
+        });
 
         let mut warnings = Vec::new();
         let file = t.to_file(&mut warnings);
@@ -737,6 +766,9 @@ mod tests {
             }
             None => panic!("audio clip missing"),
         }
+        let p = &loaded.arrangement[0];
+        assert_eq!((p.start, p.length, p.offset), (8.0, 6.0, 1.0));
+        assert_eq!(p.clip.as_midi().map(|m| m.notes()), Some(&[note][..]));
     }
 
     #[test]

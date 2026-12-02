@@ -25,7 +25,9 @@ use engine::{AudioData, ClipNote, ParamDef, Quantize};
 use serde::{Deserialize, Serialize};
 
 pub mod render;
-pub use render::{build_host, db_to_gain, render, scene_bars, used_scenes};
+pub use render::{
+    arrangement_end, build_host, db_to_gain, render, render_arrangement, scene_bars, used_scenes,
+};
 
 /// Bumped when the format changes in a way older versions can't read.
 pub const FORMAT_VERSION: u32 = 1;
@@ -83,6 +85,8 @@ pub struct Track {
     pub sends_db: Vec<f32>,
     pub effects: Vec<Device>,
     pub clips: Vec<Slot>,
+    /// The Arrangement View timeline.
+    pub arrangement: Vec<Placed>,
 }
 
 impl Default for Track {
@@ -97,6 +101,7 @@ impl Default for Track {
             sends_db: Vec::new(),
             effects: Vec::new(),
             clips: Vec::new(),
+            arrangement: Vec::new(),
         }
     }
 }
@@ -185,6 +190,19 @@ impl Device {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Slot {
     pub scene: usize,
+    pub clip: ClipData,
+}
+
+/// A clip on a track's timeline (see `engine::Placement`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Placed {
+    /// Song position (beats).
+    pub start: f64,
+    /// Beats it lasts on the timeline.
+    pub length: f64,
+    /// Beats into the clip it starts.
+    #[serde(default)]
+    pub offset: f64,
     pub clip: ClipData,
 }
 
@@ -356,32 +374,55 @@ impl Project {
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
         let dir = path.parent().unwrap_or(Path::new("."));
         let samples = dir.join(SAMPLES_DIR);
-        let mut written = Vec::new();
+        // Files written so far, and the audio in each: clips sharing audio (a session
+        // clip copied onto the timeline) share a file.
+        let mut written: Vec<(String, Arc<AudioData>)> = Vec::new();
+        let mut write = |clip: &mut ClipData, name: String| -> Result<(), String> {
+            let ClipData::Audio {
+                file,
+                data: Some(data),
+                ..
+            } = clip
+            else {
+                return Ok(());
+            };
+            if let Some((f, _)) = written.iter().find(|(_, d)| Arc::ptr_eq(d, data)) {
+                *file = f.clone();
+                return Ok(());
+            }
+            *file = name;
+            let audio: Vec<f32> = (0..data.len()).map(|i| data.get(i)).collect();
+            engine::wav::write(
+                &samples.join(&*file),
+                &audio,
+                1,
+                data.sample_rate().round() as u32,
+            )?;
+            written.push((file.clone(), data.clone()));
+            Ok(())
+        };
         for (t, track) in self.tracks.iter_mut().enumerate() {
             for slot in &mut track.clips {
-                if let ClipData::Audio {
-                    file,
-                    data: Some(data),
-                    ..
-                } = &mut slot.clip
-                {
-                    *file = format!("track{}-scene{}.wav", t + 1, slot.scene + 1);
-                    let audio: Vec<f32> = (0..data.len()).map(|i| data.get(i)).collect();
-                    engine::wav::write(
-                        &samples.join(&*file),
-                        &audio,
-                        1,
-                        data.sample_rate().round() as u32,
-                    )?;
-                    written.push(file.clone());
-                }
+                write(
+                    &mut slot.clip,
+                    format!("track{}-scene{}.wav", t + 1, slot.scene + 1),
+                )?;
+            }
+            for (i, placed) in track.arrangement.iter_mut().enumerate() {
+                write(
+                    &mut placed.clip,
+                    format!("track{}-arrangement{}.wav", t + 1, i + 1),
+                )?;
             }
         }
         // Clear out audio from clips that have since been deleted or moved.
         if let Ok(entries) = std::fs::read_dir(&samples) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with("track") && name.ends_with(".wav") && !written.contains(&name) {
+                if name.starts_with("track")
+                    && name.ends_with(".wav")
+                    && !written.iter().any(|(f, _)| *f == name)
+                {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -411,27 +452,38 @@ impl Project {
         }
         let samples = path.parent().unwrap_or(Path::new(".")).join(SAMPLES_DIR);
         let mut warnings = Vec::new();
-        for track in &mut project.tracks {
-            track.clips.retain_mut(|slot| {
-                let ClipData::Audio {
-                    file, data, bpm, ..
-                } = &mut slot.clip
-                else {
-                    return true;
-                };
-                let wav = samples.join(&*file);
-                match engine::wav::read(&wav) {
-                    Ok((interleaved, rate, channels)) => {
-                        let mono = engine::wav::to_mono(&interleaved, channels as usize);
-                        *data = Some(AudioData::from_samples(&mono, rate as f32, *bpm));
-                        true
-                    }
-                    Err(e) => {
-                        warnings.push(format!("Left out an audio clip: {e}"));
-                        false
-                    }
+        // Files read so far: clips that shared audio when saved share it again.
+        let mut read: Vec<(String, Arc<AudioData>)> = Vec::new();
+        // Load a clip's audio; false if it couldn't be.
+        let mut load = |clip: &mut ClipData| -> bool {
+            let ClipData::Audio {
+                file, data, bpm, ..
+            } = clip
+            else {
+                return true;
+            };
+            if let Some((_, d)) = read.iter().find(|(f, _)| f == file) {
+                *data = Some(d.clone());
+                return true;
+            }
+            let wav = samples.join(&*file);
+            match engine::wav::read(&wav) {
+                Ok((interleaved, rate, channels)) => {
+                    let mono = engine::wav::to_mono(&interleaved, channels as usize);
+                    let d = AudioData::from_samples(&mono, rate as f32, *bpm);
+                    read.push((file.clone(), d.clone()));
+                    *data = Some(d);
+                    true
                 }
-            });
+                Err(e) => {
+                    warnings.push(format!("Left out an audio clip: {e}"));
+                    false
+                }
+            }
+        };
+        for track in &mut project.tracks {
+            track.clips.retain_mut(|slot| load(&mut slot.clip));
+            track.arrangement.retain_mut(|p| load(&mut p.clip));
         }
         Ok((project, warnings))
     }
@@ -464,6 +516,73 @@ mod tests {
         let (values, unknown) = d.values(DEFS);
         assert_eq!(values, vec![20_000.0, 0.3]);
         assert_eq!(unknown, vec!["old".to_string()]);
+    }
+
+    #[test]
+    fn timelines_save_and_clips_sharing_audio_share_a_file() {
+        let dir = std::env::temp_dir().join(format!("daw-arrangement-test-{}", std::process::id()));
+        let path = dir.join("Song").join("Song.dawset");
+        let take = AudioData::from_samples(&[0.25; 500], 48_000.0, 120.0);
+        let other = AudioData::from_samples(&[0.5; 300], 48_000.0, 120.0);
+        let audio = |data: &Arc<AudioData>| ClipData::Audio {
+            name: "Take".into(),
+            length: 4.0,
+            bpm: 120.0,
+            gain_db: 0.0,
+            file: String::new(),
+            data: Some(data.clone()),
+        };
+        let placed = |start, clip| Placed {
+            start,
+            length: 8.0,
+            offset: 1.0,
+            clip,
+        };
+        let mut project = Project {
+            tracks: vec![Track {
+                clips: vec![Slot {
+                    scene: 0,
+                    clip: audio(&take),
+                }],
+                // The session take copied onto the timeline twice, and another clip.
+                arrangement: vec![
+                    placed(0.0, audio(&take)),
+                    placed(8.0, audio(&take)),
+                    placed(16.0, audio(&other)),
+                ],
+                ..Track::default()
+            }],
+            ..Project::default()
+        };
+        project.save(&path).unwrap();
+        let mut files: Vec<String> = std::fs::read_dir(dir.join("Song/Samples"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["track1-arrangement3.wav", "track1-scene1.wav"]);
+        let (loaded, warnings) = Project::load(&path).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let arr = &loaded.tracks[0].arrangement;
+        assert_eq!(arr.len(), 3);
+        assert_eq!(
+            (arr[1].start, arr[1].length, arr[1].offset),
+            (8.0, 8.0, 1.0)
+        );
+        let data = |c: &ClipData| match c {
+            ClipData::Audio { data: Some(d), .. } => d.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(Arc::ptr_eq(
+            &data(&arr[0].clip),
+            &data(&loaded.tracks[0].clips[0].clip)
+        ));
+        assert!(Arc::ptr_eq(&data(&arr[0].clip), &data(&arr[1].clip)));
+        assert_eq!(
+            (data(&arr[2].clip).len(), data(&arr[2].clip).get(0)),
+            (300, 0.5)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

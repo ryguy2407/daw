@@ -4,13 +4,14 @@
 //! - `render demo-project --out dir`: write the `render session` demo (4 tracks of
 //!   example clips, panned, with a reverb and a delay on the returns) as a real set,
 //!   to open in the app.
-//! - `render project song.dawset [--scene N] [--bars B]`: export scenes of a set to a
-//!   WAV, exactly as the app's Export does, and run the usual checks.
+//! - `render project song.dawset [--scene N] [--bars B] [--arrangement]`: export scenes
+//!   of a set (or its Arrangement View timeline) to a WAV, exactly as the app's Export
+//!   does, and run the usual checks.
 
 use std::path::Path;
 use std::time::Instant;
 
-use project::{ClipData, Device, Project, Return, Slot, Track};
+use project::{ClipData, Device, Placed, Project, Return, Slot, Track};
 
 use crate::session::{RETURNS, TRACKS};
 
@@ -40,6 +41,30 @@ pub fn write_demo(out_dir: &Path) -> Result<bool, String> {
             .iter()
             .find(|c| c.name == clip)
             .ok_or_else(|| format!("no example clip {clip}"))?;
+        let data = ClipData::Midi {
+            name: clip.name.clone(),
+            length: clip.length,
+            notes: clip.notes().to_vec(),
+        };
+        // The timeline plays the scenes one after another (each clip once), then
+        // the last chords again, cut off after 2 bars.
+        let mut arrangement: Vec<Placed> = scenes
+            .iter()
+            .map(|&scene| Placed {
+                start: scene as f64 * clip.length,
+                length: clip.length,
+                offset: 0.0,
+                clip: data.clone(),
+            })
+            .collect();
+        if clip.name == "Chords" {
+            arrangement.push(Placed {
+                start: 3.0 * clip.length,
+                length: 8.0,
+                offset: 0.0,
+                clip: data.clone(),
+            });
+        }
         tracks.push(Track {
             instrument: Some(device(id, params, info.presets, preset)?),
             volume_db: -6.0,
@@ -58,13 +83,10 @@ pub fn write_demo(out_dir: &Path) -> Result<bool, String> {
                 .iter()
                 .map(|&scene| Slot {
                     scene,
-                    clip: ClipData::Midi {
-                        name: clip.name.clone(),
-                        length: clip.length,
-                        notes: clip.notes().to_vec(),
-                    },
+                    clip: data.clone(),
                 })
                 .collect(),
+            arrangement,
             ..Track::default()
         });
     }
@@ -88,7 +110,7 @@ pub fn write_demo(out_dir: &Path) -> Result<bool, String> {
         .join(format!("Demo.{}", project::EXTENSION));
     p.save(&path)?;
     println!(
-        "Wrote {} (4 tracks, scenes 1-3, reverb on A, delay on B): open it in the app \
+        "Wrote {} (4 tracks, scenes 1-3 and an arrangement of them, reverb on A, delay on B): open it in the app \
          (drop it on the window, or copy the Demo folder into Documents/DAW Projects)",
         path.display()
     );
@@ -96,15 +118,30 @@ pub fn write_demo(out_dir: &Path) -> Result<bool, String> {
 }
 
 /// Export scenes of a set (`scene` 1-based; None = every scene with clips, in order;
-/// `bars` None = each scene's own length).
+/// `bars` None = each scene's own length), or its timeline (`arrangement`).
 pub fn export(
     file: &Path,
     scene: Option<usize>,
     bars: Option<u32>,
+    arrangement: bool,
     sample_rate: u32,
     out: &Path,
 ) -> Result<bool, String> {
     let (p, mut warnings) = Project::load(file)?;
+    if arrangement {
+        let end = project::arrangement_end(&p);
+        if end <= 0.0 {
+            return Err(format!("{} has nothing on its timeline", file.display()));
+        }
+        let start = Instant::now();
+        let r = project::render_arrangement(&p, sample_rate);
+        warnings.extend(r.warnings.iter().cloned());
+        let what = format!(
+            "the arrangement, {:.0} bars",
+            end / p.beats_per_bar.max(1) as f64
+        );
+        return finish(&p, &r, &warnings, &what, start, out);
+    }
     let scenes = match scene {
         Some(s) if s >= 1 => vec![s - 1],
         Some(_) => return Err("scenes are numbered from 1".into()),
@@ -119,13 +156,7 @@ pub fn export(
         .collect();
     let start = Instant::now();
     let r = project::render(&p, &plan, sample_rate);
-    let elapsed = start.elapsed().as_secs_f64();
-    warnings.extend(r.warnings);
-    for w in &warnings {
-        eprintln!("warning: {w}");
-    }
-    super::write_wav(out, &r.audio, 2, sample_rate)?;
-    let seconds = r.audio.len() as f64 / 2.0 / sample_rate as f64;
+    warnings.extend(r.warnings.iter().cloned());
     let described: Vec<String> = plan
         .iter()
         .map(|(s, b)| {
@@ -136,11 +167,29 @@ pub fn export(
             )
         })
         .collect();
+    finish(&p, &r, &warnings, &described.join(", "), start, out)
+}
+
+/// Write an export, describe it and check it.
+fn finish(
+    p: &Project,
+    r: &project::render::Rendered,
+    warnings: &[String],
+    what: &str,
+    start: Instant,
+    out: &Path,
+) -> Result<bool, String> {
+    let elapsed = start.elapsed().as_secs_f64();
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+    let sample_rate = r.sample_rate;
+    super::write_wav(out, &r.audio, 2, sample_rate)?;
+    let seconds = r.audio.len() as f64 / 2.0 / sample_rate as f64;
     println!(
-        "Wrote {} ({seconds:.1} s at {} BPM: {}, then {:.1} s ringing out)",
+        "Wrote {} ({seconds:.1} s at {} BPM: {what}, then {:.1} s ringing out)",
         out.display(),
         p.tempo,
-        described.join(", "),
         r.tail_seconds
     );
     println!(
