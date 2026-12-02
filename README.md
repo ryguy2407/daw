@@ -188,7 +188,12 @@ until any echoes or reverb tail have died away, and also writes the dry version 
 
 The row at the very top: **New**, **Open** (lists your projects), **Save** (Ctrl+S; asks for a
 name the first time), **Save as…** and **Folder** (shows the projects folder). You can also
-drop a `.dawset` file on the window to open it.
+drop a `.dawset` file on the window to open it. A `*` after the name means there are unsaved
+changes; **New**, **Open** and closing the window ask whether to save them first.
+
+Every 2 minutes, unsaved work is also copied to an autosave in the app's data folder (never over
+your own file). If the app closes without saving (a crash, a power cut), next time it offers to
+**Recover** that copy.
 
 **Export…** renders scenes to a stereo WAV (32-bit float) in the project's `Exports` folder:
 one scene, or every scene that has clips, one after another (a quick song sketch). **Bars** is

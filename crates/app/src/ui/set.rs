@@ -19,6 +19,19 @@ use crate::track::SCENES;
 use crate::track::TrackUi;
 use crate::transport::TransportPanel;
 
+/// Something that would throw away unsaved changes, waiting for "Save changes?".
+#[derive(Debug, Clone)]
+pub enum Pending {
+    New,
+    Open(PathBuf),
+    Quit,
+}
+
+/// How often unsaved work is copied to the autosave (seconds).
+const AUTOSAVE_EVERY: f64 = 120.0;
+/// How often to check whether there are unsaved changes (seconds).
+const DIRTY_CHECK_EVERY: f64 = 1.0;
+
 /// The Export row's choices.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExportForm {
@@ -46,28 +59,66 @@ impl DawApp {
         (p, warnings)
     }
 
-    pub(super) fn save_project(&mut self, path: PathBuf) {
+    /// The set as text (without audio samples), for spotting unsaved changes: if it's
+    /// the same as when last saved or opened, nothing has changed.
+    pub(super) fn snapshot(&self) -> String {
+        serde_json::to_string(&self.to_project().0).unwrap_or_default()
+    }
+
+    /// The set now matches what's on disk (just saved, opened or started afresh), so
+    /// the recovery copy isn't needed any more.
+    fn mark_clean(&mut self) {
+        self.saved_snapshot = self.snapshot();
+        self.autosaved_snapshot = self.saved_snapshot.clone();
+        self.dirty = false;
+        self.finish_autosave();
+        if self.recovery.is_none() {
+            project::clear_autosave();
+        }
+    }
+
+    /// Wait for an autosave being written (a moment), so it can't land after a clear.
+    fn finish_autosave(&mut self) {
+        if let Some(job) = self.autosave_job.take() {
+            let _ = job.join();
+        }
+    }
+
+    /// Returns true if it was saved.
+    pub(super) fn save_project(&mut self, path: PathBuf) -> bool {
         let (mut p, warnings) = self.to_project();
-        self.project_message = Some(match p.save(&path) {
+        match p.save(&path) {
             Ok(()) => {
                 let name = project::name_of(&path);
                 self.project_path = Some(path);
-                if warnings.is_empty() {
+                self.project_message = Some(if warnings.is_empty() {
                     format!("Saved {name}")
                 } else {
                     format!("Saved {name}. {}", warnings.join(". "))
-                }
+                });
+                self.mark_clean();
+                true
             }
-            Err(e) => format!("Couldn't save: {e}"),
-        });
+            Err(e) => {
+                self.project_message = Some(format!("Couldn't save: {e}"));
+                false
+            }
+        }
     }
 
     pub(super) fn open_project(&mut self, path: PathBuf) {
+        if self.load_set(path) {
+            self.mark_clean();
+        }
+    }
+
+    /// Replace the set with the one in `path`. Returns true if it loaded.
+    fn load_set(&mut self, path: PathBuf) -> bool {
         let (p, mut warnings) = match Project::load(&path) {
             Ok(loaded) => loaded,
             Err(e) => {
                 self.project_message = Some(format!("Couldn't open: {e}"));
-                return;
+                return false;
             }
         };
         if p.tracks.len() > MAX_TRACKS {
@@ -101,6 +152,7 @@ impl DawApp {
         } else {
             format!("Opened {name}. {}", warnings.join(". "))
         });
+        true
     }
 
     pub(super) fn new_project(&mut self) {
@@ -113,6 +165,170 @@ impl DawApp {
         );
         self.project_path = None;
         self.project_message = Some("New set".into());
+        self.mark_clean();
+    }
+
+    /// Do something that replaces the set (or closes the app), asking "Save
+    /// changes?" first if there are any.
+    fn request(&mut self, action: Pending, ctx: &egui::Context) {
+        self.dirty = self.snapshot() != self.saved_snapshot;
+        if self.dirty {
+            self.pending_name.clear();
+            self.pending = Some(action);
+        } else {
+            self.perform(action, ctx);
+        }
+    }
+
+    fn perform(&mut self, action: Pending, ctx: &egui::Context) {
+        self.pending = None;
+        match action {
+            Pending::New => self.new_project(),
+            Pending::Open(path) => self.open_project(path),
+            Pending::Quit => {
+                // Leaving without saving on purpose: no recovery copy needed (unless
+                // there's an old one the user hasn't decided about yet).
+                self.allow_close = true;
+                self.finish_autosave();
+                if self.recovery.is_none() {
+                    project::clear_autosave();
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// The "Save changes?" dialog, while something is waiting for it.
+    fn pending_dialog(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending.clone() else {
+            return;
+        };
+        let name = self
+            .project_path
+            .as_deref()
+            .map_or_else(|| "This set".to_string(), project::name_of);
+        let before = match &action {
+            Pending::New => "starting a new set".to_string(),
+            Pending::Open(p) => format!("opening {}", project::name_of(p)),
+            Pending::Quit => "closing".to_string(),
+        };
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("save changes")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.heading("Save changes?");
+            ui.label(format!(
+                "{name} has changes that aren't saved. Save them before {before}?"
+            ));
+            let path = match &self.project_path {
+                Some(p) => Some(p.clone()),
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        ui.text_edit_singleline(&mut self.pending_name);
+                    });
+                    project::path_for(&self.pending_name)
+                }
+            };
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(path.is_some(), egui::Button::new("Save"))
+                    .clicked()
+                {
+                    choice = path.map(Some);
+                }
+                if ui.button("Don't save").clicked() {
+                    choice = Some(None);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.pending = None;
+                }
+            });
+        });
+        match choice {
+            Some(Some(path)) => {
+                if self.save_project(path) {
+                    self.perform(action, ctx);
+                }
+            }
+            Some(None) => self.perform(action, ctx),
+            None => {}
+        }
+    }
+
+    /// Keep `dirty` up to date, write the autosave now and then, and catch the
+    /// window being closed with unsaved changes.
+    fn housekeeping(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        if now - self.dirty_checked_at >= DIRTY_CHECK_EVERY {
+            self.dirty_checked_at = now;
+            self.dirty = self.snapshot() != self.saved_snapshot;
+        }
+        // Autosave: a copy in the app's data folder, never over the set itself. Not
+        // while an old copy is waiting to be recovered (that would overwrite it).
+        if now >= self.autosave_due {
+            self.autosave_due = now + AUTOSAVE_EVERY;
+            let snapshot = self.snapshot();
+            let finished = self.autosave_job.as_ref().is_none_or(|j| j.is_finished());
+            if self.recovery.is_none() && finished && snapshot != self.autosaved_snapshot {
+                self.finish_autosave();
+                self.autosaved_snapshot = snapshot;
+                let (mut p, _) = self.to_project();
+                let origin = self.project_path.clone();
+                self.autosave_job = Some(std::thread::spawn(move || {
+                    let _ = project::write_autosave(&mut p, origin.as_deref());
+                }));
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            self.dirty = self.snapshot() != self.saved_snapshot;
+            if self.dirty {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.request(Pending::Quit, ctx);
+            } else {
+                self.perform(Pending::Quit, ctx);
+            }
+        }
+        self.pending_dialog(ctx);
+    }
+
+    /// Offer to bring back work from a session that ended without saving.
+    fn recovery_row(&mut self, ui: &mut egui::Ui) {
+        let Some(found) = self.recovery.clone() else {
+            return;
+        };
+        let mut recover = false;
+        let mut discard = false;
+        ui.horizontal_wrapped(|ui| {
+            let minutes = found.age.as_secs() / 60;
+            let when = match minutes {
+                0 => "less than a minute ago".to_string(),
+                1 => "1 minute ago".to_string(),
+                m if m < 120 => format!("{m} minutes ago"),
+                m => format!("{} hours ago", m / 60),
+            };
+            let what = found
+                .origin
+                .as_deref()
+                .map_or_else(|| "an unsaved set".to_string(), project::name_of);
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("The app closed without saving. There's a copy of {what} from {when}."),
+            );
+            recover = ui.button("Recover").clicked();
+            discard = ui.button("Discard").clicked();
+        });
+        if recover && self.load_set(found.path.clone()) {
+            // Back as it was, but not saved yet: keep the copy until it is.
+            self.project_path = found.origin.clone();
+            self.saved_snapshot.clear();
+            self.dirty = true;
+            self.recovery = None;
+            self.project_message = Some("Recovered: save it to keep it".into());
+        } else if discard {
+            self.recovery = None;
+            project::clear_autosave();
+        }
     }
 
     /// Swap in a whole new set and rebuild the engine with it.
@@ -150,10 +366,13 @@ impl DawApp {
     /// The Project row at the top of the window.
     pub(super) fn project_row(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.housekeeping(&ctx);
         // Ctrl+S (Cmd+S on a Mac): save, or ask for a name the first time.
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
             match self.project_path.clone() {
-                Some(path) => self.save_project(path),
+                Some(path) => {
+                    self.save_project(path);
+                }
                 None => self.save_as = Some(String::new()),
             }
         }
@@ -166,7 +385,7 @@ impl DawApp {
                 .find(|p| p.extension().is_some_and(|e| e == project::EXTENSION))
         });
         if let Some(path) = dropped {
-            self.open_project(path);
+            self.request(Pending::Open(path), &ctx);
         }
 
         let mut open = None;
@@ -175,13 +394,15 @@ impl DawApp {
                 .project_path
                 .as_deref()
                 .map_or_else(|| "Untitled".to_string(), project::name_of);
-            ui.strong(name);
+            let star = if self.dirty { " *" } else { "" };
+            ui.strong(format!("{name}{star}"))
+                .on_hover_text(if self.dirty { "Not saved" } else { "Saved" });
             if ui
                 .button("New")
                 .on_hover_text("Start an empty set")
                 .clicked()
             {
-                self.new_project();
+                self.request(Pending::New, &ctx);
             }
             ui.menu_button("Open", |ui| {
                 let found = project::list();
@@ -200,7 +421,9 @@ impl DawApp {
             let save = ui.button("Save").on_hover_text("Save (Ctrl+S)");
             if save.clicked() {
                 match self.project_path.clone() {
-                    Some(path) => self.save_project(path),
+                    Some(path) => {
+                        self.save_project(path);
+                    }
                     None => self.save_as = Some(String::new()),
                 }
             }
@@ -242,8 +465,9 @@ impl DawApp {
             }
         });
         if let Some(path) = open {
-            self.open_project(path);
+            self.request(Pending::Open(path), &ctx);
         }
+        self.recovery_row(ui);
         self.save_as_row(ui);
         self.export_row(ui);
         self.poll_export();

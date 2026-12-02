@@ -95,6 +95,23 @@ pub struct DawApp {
     export_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Folder the last export went to (for the "Show" button).
     export_dir: Option<PathBuf>,
+    /// The set as text when last saved or opened (see `snapshot`), and whether it
+    /// differs now (checked every second).
+    saved_snapshot: String,
+    dirty: bool,
+    dirty_checked_at: f64,
+    /// Waiting for an answer to "Save changes?", and the name typed there.
+    pending: Option<set::Pending>,
+    pending_name: String,
+    /// The user has answered: the window may close.
+    allow_close: bool,
+    /// When the next autosave is due (seconds), what it last saved, and the thread
+    /// writing it.
+    autosave_due: f64,
+    autosaved_snapshot: String,
+    autosave_job: Option<std::thread::JoinHandle<()>>,
+    /// A copy left by a session that ended without saving, until the user decides.
+    recovery: Option<project::Autosave>,
 }
 
 impl DawApp {
@@ -134,7 +151,20 @@ impl DawApp {
             export: None,
             export_job: None,
             export_dir: None,
+            saved_snapshot: String::new(),
+            dirty: false,
+            dirty_checked_at: 0.0,
+            pending: None,
+            pending_name: String::new(),
+            allow_close: false,
+            autosave_due: 120.0,
+            autosaved_snapshot: String::new(),
+            autosave_job: None,
+            recovery: project::find_autosave(),
         };
+        // The starting set counts as "saved": nothing to lose yet.
+        app.saved_snapshot = app.snapshot();
+        app.autosaved_snapshot = app.saved_snapshot.clone();
         app.refresh_devices();
         if let Some(d) = app.devices.first().cloned() {
             app.open_device(&d);

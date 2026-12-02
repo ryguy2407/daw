@@ -63,11 +63,11 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 7 in progress: projects)
+### Current state (milestone 7 done: projects; next: Clip View editor)
 Agreed order (2026-12): milestone 7 (projects: save/load, export), then a **Clip View** editor (piano roll:
 draw/move/resize/delete notes, velocity, loop length; audio clip settings), then the Arrangement View.
 Milestone 7 plan: (1) save/load sets ✅ (2) export a scene to WAV (app) + `render project` (CLI) ✅
-(3) unsaved-changes warning + autosave.
+(3) unsaved-changes warning + autosave ✅. Milestone 7 is done; next: the Clip View editor.
 Milestone 5 (Session View) is done; grid controllers are untested on hardware so far.
 Milestone 6 plan: (1) stereo mixer: pan, solo, master ✅ (2) `Effect` trait + per-track effect chain +
 filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync for delay and filter LFO ✅ (4) sends/returns (2 return tracks) ✅
@@ -171,7 +171,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `Audio{name,length,bpm,file, #[serde(skip)] data}`). A project = folder `projects_dir()` (Documents/DAW
   Projects, else data dir) `/<name>/<name>.dawset` + `Samples/trackN-sceneM.wav` (mono float). `save` writes
   WAVs, deletes stale `track*.wav`, writes JSON to `.tmp` then renames; `load` reads WAVs (missing → warning,
-  clip left out); `list()`, `path_for(name)`, `clean_name`, `name_of`. `render.rs`: `ClipData::to_clip/from_clip`
+  clip left out); `list()`, `path_for(name)`, `clean_name`, `name_of`. Autosave:
+  `write_autosave(p, origin)` → data dir `autosave/Autosave.dawset` + `origin.txt`, `find_autosave()` →
+  `Autosave{path, origin, age}`, `clear_autosave()`. `render.rs`: `ClipData::to_clip/from_clip`
   (shared with the app), `build_host(p, sr)` (fresh Host from a set + warnings; tempo/bpb as queued commands),
   `scene_bars` (longest clip, whole bars), `used_scenes`, `render(p, &[(scene, bars)], sr)` → stereo `Rendered`
   (metronome off, quantize 1 bar, each scene launched `min(1 beat, half a bar)` before its bar line, stop all
@@ -233,7 +235,13 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `TransportPanel::save_to/load_from`; Export… row (`ExportForm`: scene or all used in order, bars 0 = Auto) →
   `project::render` on a background thread (mpsc result + repaint) → `<project dir or projects_dir/Untitled>/
   Exports/<name>[ - scene N].wav`, message with peak (warns over 0 dB), Show button; open/new = `replace_set` → `restart_engine` (reopens the device, so
-  `set_up` builds a fresh Host); recordings in progress aren't saved; `takes` continues from "Take n"),
+  `set_up` builds a fresh Host); recordings in progress aren't saved; `takes` continues from "Take n"; unsaved changes: `snapshot()` = set
+  JSON without samples vs `saved_snapshot` (checked every 1 s → `dirty`, `*` after the name); New/Open/drop/
+  window close go through `request(Pending)` → `egui::Modal` "Save changes?" (Save (name box if untitled) / Don't
+  save / Cancel); close via `close_requested` + `CancelClose`, then `allow_close` + `ViewportCommand::Close`;
+  autosave every 120 s if changed, on a thread (`autosave_job`, joined before clearing), never while a recovery
+  offer is open; `mark_clean` (save/open/new) clears the autosave; clean quit clears it; startup
+  `find_autosave` → recovery row (Recover = load, path = origin, dirty; Discard = clear)),
   `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
