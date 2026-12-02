@@ -148,6 +148,12 @@ pub struct AudioClip {
     pub data: Arc<AudioData>,
     /// Loop length in beats.
     pub length: f64,
+    /// Volume as a linear gain (1.0 = as recorded).
+    pub gain: f32,
+    /// The tempo the audio plays at its original speed, if set on this clip (None =
+    /// the tempo it was recorded at, [`AudioData::bpm`]). Kept here rather than in the
+    /// shared data so each version of the clip (for undo) has its own.
+    pub tempo: Option<f64>,
 }
 
 impl AudioClip {
@@ -155,11 +161,11 @@ impl AudioClip {
     /// sets the tempo and length when recording starts.
     pub fn for_recording(name: impl Into<String>, seconds: f64, sample_rate: f32) -> Self {
         let capacity = (seconds.max(0.1) * sample_rate as f64).ceil() as usize;
-        Self {
-            name: name.into(),
-            data: AudioData::with_capacity(capacity, sample_rate, 120.0),
-            length: crate::clip::OPEN_LENGTH,
-        }
+        Self::new(
+            name,
+            AudioData::with_capacity(capacity, sample_rate, 120.0),
+            crate::clip::OPEN_LENGTH,
+        )
     }
 
     /// Audio (e.g. from a WAV file) taken to be at tempo `bpm`, looping over whole
@@ -174,11 +180,38 @@ impl AudioClip {
         let data = AudioData::from_samples(samples, sample_rate, bpm);
         let beats = samples.len() as f64 / data.samples_per_beat();
         let bar = beats_per_bar.max(1) as f64;
+        Self::new(name, data, ((beats / bar).ceil().max(1.0)) * bar)
+    }
+
+    /// A clip of `data`, `length` beats long, at its recorded tempo and full volume.
+    pub fn new(name: impl Into<String>, data: Arc<AudioData>, length: f64) -> Self {
         Self {
             name: name.into(),
             data,
-            length: ((beats / bar).ceil().max(1.0)) * bar,
+            length,
+            gain: 1.0,
+            tempo: None,
         }
+    }
+
+    /// The tempo at which the audio plays at its original speed.
+    pub fn tempo(&self) -> f64 {
+        self.tempo.unwrap_or_else(|| self.data.bpm()).max(1.0)
+    }
+
+    /// Samples of the audio per beat (at [`tempo`](Self::tempo)).
+    pub fn samples_per_beat(&self) -> f64 {
+        60.0 / self.tempo() * self.data.sample_rate() as f64
+    }
+
+    /// The tempo that makes all the audio last exactly the loop: e.g. a 2-bar drum loop
+    /// in a 2-bar clip plays exactly in time, whatever tempo it was played at.
+    pub fn tempo_to_fit(&self) -> f64 {
+        let seconds = self.data.len() as f64 / self.data.sample_rate() as f64;
+        if seconds <= 0.0 {
+            return self.tempo();
+        }
+        (self.length * 60.0 / seconds).clamp(20.0, 999.0)
     }
 
     pub fn is_open(&self) -> bool {
@@ -190,7 +223,7 @@ impl AudioClip {
     /// playing at another tempo sounds smooth.
     #[inline]
     pub fn sample_at(&self, pos: f64) -> f32 {
-        let per_beat = self.data.samples_per_beat();
+        let per_beat = self.samples_per_beat();
         let x = pos * per_beat;
         let end = self.length * per_beat;
         if x < 0.0 || x >= end {
@@ -201,7 +234,7 @@ impl AudioClip {
         let i = x as usize;
         let frac = (x - i as f64) as f32;
         let (a, b) = (self.data.get(i), self.data.get(i + 1));
-        (a + (b - a) * frac) * gain
+        (a + (b - a) * frac) * gain * self.gain
     }
 }
 
@@ -232,6 +265,31 @@ mod tests {
         assert!((clip.sample_at(one_ms) - 0.5).abs() < 0.01);
         assert_eq!(clip.sample_at(1.0), 1.0);
         assert!(clip.sample_at(4.0 - one_ms) < 0.51);
+    }
+
+    #[test]
+    fn gain_and_tempo_are_per_clip() {
+        let samples: Vec<f32> = (0..48_000).map(|i| i as f32 / 48_000.0).collect();
+        let a = AudioClip::from_samples("t", &samples, 48_000.0, 120.0, 4);
+        let mut b = a.clone();
+        b.gain = 0.5;
+        b.tempo = Some(60.0); // as if recorded at 60 BPM: plays at half speed at 120
+        assert_eq!(a.data.bpm(), 120.0, "the shared data is untouched");
+        let at = |c: &AudioClip, beat: f64| c.sample_at(beat);
+        assert!((at(&a, 1.0) - samples[24_000]).abs() < 1e-5);
+        // At 60 BPM a beat is a whole second: past the audio.
+        assert_eq!(at(&b, 1.0), 0.0);
+        assert!((at(&b, 0.5) - 0.5 * samples[24_000]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fit_makes_the_audio_fill_the_loop() {
+        // 3 s of audio in a 2-bar (8-beat) loop: 8 beats in 3 s = 160 BPM.
+        let mut c = AudioClip::from_samples("t", &[0.1; 144_000], 48_000.0, 120.0, 4);
+        c.length = 8.0;
+        assert!((c.tempo_to_fit() - 160.0).abs() < 1e-9);
+        c.tempo = Some(c.tempo_to_fit());
+        assert!((c.samples_per_beat() * 8.0 - 144_000.0).abs() < 1e-6);
     }
 
     #[test]

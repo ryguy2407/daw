@@ -277,7 +277,7 @@ impl Clip {
             Clip::Midi(c) => c.shown_length(beats_per_bar),
             Clip::Audio(c) if c.is_open() => {
                 let bar = beats_per_bar.max(1) as f64;
-                let beats = c.data.len() as f64 / c.data.samples_per_beat();
+                let beats = c.data.len() as f64 / c.samples_per_beat();
                 (beats / bar).ceil().max(1.0) * bar
             }
             Clip::Audio(c) => c.length,

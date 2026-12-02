@@ -34,13 +34,15 @@ impl ClipData {
             ClipData::Audio {
                 name,
                 length,
+                bpm,
+                gain_db,
                 data: Some(data),
                 ..
             } => Some(
                 AudioClip {
-                    name: name.clone(),
-                    data: data.clone(),
-                    length: *length,
+                    gain: 10f32.powf(gain_db / 20.0),
+                    tempo: Some(*bpm),
+                    ..AudioClip::new(name.clone(), data.clone(), *length)
                 }
                 .into(),
             ),
@@ -59,7 +61,8 @@ impl ClipData {
             Clip::Audio(a) => ClipData::Audio {
                 name: a.name.clone(),
                 length: a.length,
-                bpm: a.data.bpm(),
+                bpm: a.tempo(),
+                gain_db: 20.0 * a.gain.max(1e-6).log10(),
                 file: String::new(),
                 data: Some(a.data.clone()),
             },

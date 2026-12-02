@@ -201,8 +201,11 @@ pub enum ClipData {
         name: String,
         /// Loop length in beats.
         length: f64,
-        /// Tempo the audio was recorded at.
+        /// Tempo the audio plays at its original speed.
         bpm: f64,
+        /// Clip volume (dB).
+        #[serde(default)]
+        gain_db: f32,
         /// File in the project's `Samples` folder (set when saved).
         #[serde(default)]
         file: String,
@@ -506,6 +509,7 @@ mod tests {
                             name: "Take 1".into(),
                             length: 4.0,
                             bpm: 97.5,
+                            gain_db: -3.0,
                             file: String::new(),
                             data: Some(AudioData::from_samples(&audio, 44_100.0, 97.5)),
                         },
