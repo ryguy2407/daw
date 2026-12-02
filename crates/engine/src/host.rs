@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crossbeam_queue::ArrayQueue;
 use dsp::Smoother;
 
+use crate::arrangement::Lane;
 use crate::audio_clip::FADE_SECONDS;
 use crate::clip::{Clip, ClipNote};
 use crate::effect::{Effect, EffectChain};
@@ -146,6 +147,15 @@ pub enum Command {
     /// Stop every track's clip at the next quantise boundary.
     StopAllClips,
     SetLaunchQuantize(Quantize),
+    /// Replace a track's Arrangement View timeline (None = empty it). The old one
+    /// comes back as garbage.
+    SetLane {
+        track: usize,
+        lane: Option<Box<Lane>>,
+    },
+    /// Every track goes back to playing its timeline (session clips stop at once).
+    /// A track stops following its timeline when one of its session clips starts.
+    BackToArrangement,
     /// Stop clips, release notes, remove the instrument and clips from a track, and
     /// put its volume, pan, mute and solo back to their defaults.
     ClearTrack(usize),
@@ -179,6 +189,8 @@ pub enum Command {
     SetInput(Option<InputSource>),
     /// Start the transport from the top.
     Play,
+    /// Start (or jump) to a song position in beats. Session clips stop.
+    PlayFrom(f64),
     Stop,
     /// Tempo in beats per minute.
     SetTempo(f64),
@@ -192,6 +204,7 @@ pub enum Garbage {
     Instrument(Box<dyn Instrument>),
     Effect(Box<dyn Effect>),
     Clip(Box<Clip>),
+    Lane(Box<Lane>),
     Input(InputSource),
 }
 
@@ -224,6 +237,9 @@ pub struct HostShared {
     pub clip_states: [AtomicU32; MAX_TRACKS],
     /// How far into its playing clip each track is (beats).
     pub clip_positions: [AtomicF64; MAX_TRACKS],
+    /// Whether each track is playing its timeline (false once a session clip took
+    /// over, until Back to Arrangement).
+    pub following: [AtomicBool; MAX_TRACKS],
     /// Recorded notes and the end of each recording, for the UI to copy.
     pub recorded: ArrayQueue<RecordEvent>,
     /// What the recorder is doing (see [`RecordState::pack`]).
@@ -245,6 +261,7 @@ impl HostShared {
             beat: AtomicF64::new(0.0),
             clip_states: std::array::from_fn(|_| AtomicU32::new(ClipState::default().pack())),
             clip_positions: std::array::from_fn(|_| AtomicF64::new(0.0)),
+            following: std::array::from_fn(|_| AtomicBool::new(true)),
             recorded: ArrayQueue::new(8192),
             record_state: AtomicU32::new(0),
         })
@@ -276,6 +293,12 @@ struct Track {
     instrument: Option<Box<dyn Instrument>>,
     clips: [Option<Box<Clip>>; MAX_SCENES],
     player: ClipPlayer,
+    /// The Arrangement View timeline.
+    lane: Option<Box<Lane>>,
+    /// Playing the timeline (not a session clip).
+    follow: bool,
+    /// The timeline fading out after a stop or jump: (song position it's at, gain).
+    lane_fade: Option<(f64, f32)>,
     /// Effects the track's sound goes through, before its volume and pan.
     effects: EffectChain,
     /// Volume, pan, mute, solo.
@@ -292,6 +315,9 @@ impl Track {
             instrument: None,
             clips: std::array::from_fn(|_| None),
             player: ClipPlayer::new(),
+            lane: None,
+            follow: true,
+            lane_fade: None,
             effects: EffectChain::new(sample_rate),
             strip: Strip::new(sample_rate),
             sends: std::array::from_fn(|_| Smoother::new(0.0, SEND_SMOOTH_MS, sample_rate)),
@@ -441,6 +467,34 @@ impl Host {
             }
         }
         std::mem::replace(&mut t.clips[slot], clip)
+    }
+
+    /// Replace a track's timeline, returning the old one. Like [`set_clip`](Self::set_clip),
+    /// for setting up; afterwards send [`Command::SetLane`].
+    pub fn set_lane(&mut self, track: usize, lane: Option<Box<Lane>>) -> Option<Box<Lane>> {
+        let Some(t) = self.tracks.get_mut(track) else {
+            return lane;
+        };
+        if t.follow && t.lane.is_some() {
+            // Notes it was holding may not be in the new version.
+            t.player.release_all(t.instrument.as_mut());
+        }
+        std::mem::replace(&mut t.lane, lane)
+    }
+
+    /// The playhead is about to stop or jump: release notes from the timelines, and
+    /// fade out their audio from where it is.
+    fn leave_timelines(&mut self) {
+        let beat = self.transport.beat();
+        let playing = self.transport.playing();
+        for t in &mut self.tracks {
+            if t.follow && t.lane.is_some() {
+                t.player.release_all(t.instrument.as_mut());
+                if playing {
+                    t.lane_fade = Some((beat, 1.0));
+                }
+            }
+        }
     }
 
     /// Launch a clip (None = stop) on a track at the next quantise boundary.
@@ -957,6 +1011,21 @@ impl Host {
                     }
                 }
                 Command::SetLaunchQuantize(q) => self.launch_quantize = q,
+                Command::SetLane { track, lane } => {
+                    if let Some(old) = self.set_lane(track, lane) {
+                        self.throw_away(Garbage::Lane(old));
+                    }
+                }
+                Command::BackToArrangement => {
+                    let beat = self.transport.beat();
+                    for t in &mut self.tracks {
+                        if !t.follow {
+                            t.player.stop_now(beat);
+                            t.player.release_all(t.instrument.as_mut());
+                            t.follow = true;
+                        }
+                    }
+                }
                 Command::Record {
                     track,
                     slot,
@@ -976,6 +1045,10 @@ impl Host {
                     }
                 }
                 Command::ClearTrack(track) if track < MAX_TRACKS => {
+                    if let Some(old) = self.set_lane(track, None) {
+                        self.throw_away(Garbage::Lane(old));
+                    }
+                    self.tracks[track].follow = true;
                     for slot in 0..MAX_SCENES {
                         if let Some(old) = self.set_clip(track, slot, None) {
                             self.throw_away(Garbage::Clip(old));
@@ -1016,8 +1089,20 @@ impl Host {
                         self.throw_away(Garbage::Input(old));
                     }
                 }
-                Command::Play => self.transport.play(),
+                Command::Play => {
+                    self.leave_timelines();
+                    self.transport.play();
+                }
+                Command::PlayFrom(beat) => {
+                    self.end_recording_now();
+                    self.audio_take = None;
+                    self.stop_all_clips_now();
+                    self.leave_timelines();
+                    self.transport
+                        .play_from(if beat.is_finite() { beat.max(0.0) } else { 0.0 });
+                }
                 Command::Stop => {
+                    self.leave_timelines();
                     self.end_recording_now();
                     // Audio recorded so far is kept; the rest of the loop is silent.
                     self.audio_take = None;
@@ -1134,11 +1219,23 @@ impl Host {
                 events.clear();
                 if playing {
                     track.player.events(&track.clips, b0, per, frames, events);
+                    if track.player.state().playing.is_some() {
+                        // A session clip took over from the timeline.
+                        track.follow = false;
+                    }
+                    if track.follow
+                        && let Some(lane) = &track.lane
+                    {
+                        lane.events(b0, per, frames, events);
+                    }
                     events.sort();
                 }
                 let monitor = track.monitor && !audio_in.is_empty();
+                let timeline =
+                    track.lane.is_some() && (playing && track.follow || track.lane_fade.is_some());
                 if track.instrument.is_none()
                     && track.player.is_idle()
+                    && !timeline
                     && !monitor
                     && track.effects.is_empty()
                 {
@@ -1192,6 +1289,27 @@ impl Host {
                     track_mute,
                     buf,
                 );
+                if let Some(lane) = &track.lane {
+                    if playing && track.follow {
+                        lane.render_audio(b0, per, self.sample_rate, buf);
+                    }
+                    if let Some((at, gain)) = track.lane_fade.as_mut() {
+                        // Fading out after a stop or jump, carrying on from where it was.
+                        let tmp = &mut self.scratch_r[..frames];
+                        tmp.fill(0.0);
+                        lane.render_audio(*at, per, self.sample_rate, tmp);
+                        for (b, &x) in buf.iter_mut().zip(tmp.iter()) {
+                            *b += x * *gain;
+                            *gain = (*gain - self.fade_step).max(0.0);
+                        }
+                        *at += frames as f64 * per;
+                        if *gain <= 0.0 {
+                            track.lane_fade = None;
+                        }
+                    }
+                } else {
+                    track.lane_fade = None;
+                }
                 if monitor {
                     for (b, &x) in buf.iter_mut().zip(audio_in) {
                         *b += x;
@@ -1252,6 +1370,7 @@ impl Host {
             self.shared.clip_states[t].store(track.player.state().pack(), Ordering::Relaxed);
             let pos = track.player.position(&track.clips, self.transport.beat());
             self.shared.clip_positions[t].set(pos.unwrap_or(0.0));
+            self.shared.following[t].store(track.follow, Ordering::Relaxed);
         }
         self.shared
             .active_voices
@@ -1358,6 +1477,7 @@ fn write_frames(out: &mut [f32], channels: usize, left: &[f32], right: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Placement;
     use crate::{AudioClip, MidiClip, ParamDef};
 
     /// Minimal instrument for testing: outputs 0.5 while any note is held.
@@ -1831,6 +1951,75 @@ mod tests {
     }
 
     #[test]
+    fn the_timeline_plays_from_where_play_starts_until_a_session_clip_takes_over() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        // A 1-beat clip (a note for its first half) placed at beat 2, repeating for 2
+        // beats: notes at beats 2 and 3. (120 BPM: a beat is 24 000 samples.)
+        let note = crate::ClipNote {
+            start: 0.0,
+            length: 0.5,
+            note: 60,
+            velocity: 1.0,
+        };
+        let mut p = Placement::new(2.0, MidiClip::new("c", 1.0, vec![note]).into());
+        p.length = 2.0;
+        host.set_lane(0, Some(Box::new(Lane::new(vec![p]))));
+        // Play from beat 1: beat 2 is a beat later.
+        shared.send(Command::PlayFrom(1.0));
+        let mut out = vec![0.0f32; 4 * 24_000];
+        for block in out.chunks_mut(333) {
+            host.process(block, 1);
+        }
+        assert_eq!(first(&out, 0, 0.5), Some(24_000), "note at beat 2");
+        assert_eq!(first(&out, 24_000, 0.0), Some(36_000));
+        assert_eq!(first(&out, 36_000, 0.5), Some(48_000), "again at beat 3");
+        assert_eq!(first(&out, 48_000, 0.0), Some(60_000));
+        assert!(out[60_000..].iter().all(|&s| s == 0.0), "then it ends");
+        assert!(shared.following[0].load(Ordering::Relaxed));
+
+        // Back to beat 2, and launch a session clip on the track: it starts on the
+        // next bar (beat 4), and from then on the timeline is silent.
+        host.set_clip(0, 0, one_note_clip(3.0, 1.0)); // a note on beat 3 of 4
+        shared.send(Command::PlayFrom(2.0));
+        shared.send(Command::LaunchClip { track: 0, slot: 0 });
+        let mut out = vec![0.0f32; 6 * 24_000];
+        for block in out.chunks_mut(333) {
+            host.process(block, 1);
+        }
+        assert_eq!(out[100], 0.5, "timeline note at beat 2");
+        assert_eq!(
+            out[24_100], 0.5,
+            "and beat 3, before the session clip starts"
+        );
+        assert!(
+            out[48_000..120_000].iter().all(|&s| s == 0.0),
+            "from beat 4 only the session clip plays"
+        );
+        assert_eq!(out[120_100], 0.5, "its note on beat 7 (its beat 3)");
+        assert!(!shared.following[0].load(Ordering::Relaxed));
+        // Back to Arrangement: the session clip stops, the timeline plays again.
+        shared.send(Command::BackToArrangement);
+        shared.send(Command::PlayFrom(2.0));
+        let mut out = vec![0.0f32; 24_000];
+        host.process(&mut out, 1);
+        assert_eq!(out[100], 0.5);
+        assert!(shared.following[0].load(Ordering::Relaxed));
+        assert_eq!(
+            ClipState::unpack(shared.clip_states[0].load(Ordering::Relaxed)).playing,
+            None
+        );
+        // Replacing the timeline while a note sounds releases it; the old one is garbage.
+        shared.send(Command::SetLane {
+            track: 0,
+            lane: None,
+        });
+        host.process(&mut out[..64], 1);
+        assert_eq!(out[63], 0.0);
+        assert!(matches!(shared.garbage.pop(), Some(Garbage::Lane(_))));
+    }
+
+    #[test]
     fn scenes_launch_on_the_bar_and_stop_releases_notes() {
         let shared = HostShared::new();
         let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
@@ -1887,7 +2076,7 @@ mod tests {
                 Garbage::Clip(_) => clips += 1,
                 Garbage::Instrument(_) => instruments += 1,
                 Garbage::Effect(_) => effects += 1,
-                Garbage::Input(_) => {}
+                Garbage::Input(_) | Garbage::Lane(_) => {}
             }
         }
         assert_eq!((clips, instruments, effects), (2, 1, 1));

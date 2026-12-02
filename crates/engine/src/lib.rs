@@ -2,6 +2,7 @@
 //! The `Instrument` trait lives here so the engine can host any instrument without
 //! knowing about specific ones.
 
+pub mod arrangement;
 pub mod audio_clip;
 pub mod clip;
 pub mod effect;
@@ -17,6 +18,7 @@ pub mod tone;
 pub mod transport;
 pub mod wav;
 
+pub use arrangement::{Lane, Placement};
 pub use audio_clip::{AudioClip, AudioData};
 pub use clip::{Clip, ClipNote, MidiClip};
 pub use effect::{Effect, EffectChain, MAX_EFFECTS, apply_effect_preset};
