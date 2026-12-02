@@ -24,6 +24,9 @@ use std::sync::Arc;
 use engine::{AudioData, ClipNote, ParamDef, Quantize};
 use serde::{Deserialize, Serialize};
 
+pub mod render;
+pub use render::{build_host, db_to_gain, render, scene_bars, used_scenes};
+
 /// Bumped when the format changes in a way older versions can't read.
 pub const FORMAT_VERSION: u32 = 1;
 /// File extension of a set.
