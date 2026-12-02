@@ -283,6 +283,71 @@ pub fn list() -> Vec<(String, PathBuf)> {
     found
 }
 
+/// The crash-recovery copy: where it is, which set it was (if it had been saved), and
+/// how long ago it was written.
+#[derive(Debug, Clone)]
+pub struct Autosave {
+    pub path: PathBuf,
+    pub origin: Option<PathBuf>,
+    pub age: std::time::Duration,
+}
+
+const AUTOSAVE_ORIGIN: &str = "origin.txt";
+
+/// Folder holding the autosave: in the app's data folder, not with your projects.
+pub fn autosave_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("", "", "daw").map(|d| d.data_dir().join("autosave"))
+}
+
+fn autosave_path(dir: &Path) -> PathBuf {
+    dir.join(format!("Autosave.{EXTENSION}"))
+}
+
+/// Save a recovery copy of `p` (`origin`: the set it belongs to, if it has a file).
+/// Never touches the set's own file.
+pub fn write_autosave(p: &mut Project, origin: Option<&Path>) -> Result<(), String> {
+    let dir = autosave_dir().ok_or("no data folder")?;
+    write_autosave_in(&dir, p, origin)
+}
+
+fn write_autosave_in(dir: &Path, p: &mut Project, origin: Option<&Path>) -> Result<(), String> {
+    p.save(&autosave_path(dir))?;
+    let origin_file = dir.join(AUTOSAVE_ORIGIN);
+    match origin {
+        Some(o) => std::fs::write(&origin_file, o.to_string_lossy().as_bytes())
+            .map_err(|e| format!("{}: {e}", origin_file.display())),
+        None => {
+            let _ = std::fs::remove_file(origin_file);
+            Ok(())
+        }
+    }
+}
+
+/// The recovery copy left by a session that ended without saving, if any.
+pub fn find_autosave() -> Option<Autosave> {
+    find_autosave_in(&autosave_dir()?)
+}
+
+fn find_autosave_in(dir: &Path) -> Option<Autosave> {
+    let path = autosave_path(dir);
+    let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+    let origin = std::fs::read_to_string(dir.join(AUTOSAVE_ORIGIN))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()));
+    Some(Autosave {
+        path,
+        origin,
+        age: modified.elapsed().unwrap_or_default(),
+    })
+}
+
+/// Delete the recovery copy (the set was saved, or the work thrown away on purpose).
+pub fn clear_autosave() {
+    if let Some(dir) = autosave_dir() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 impl Project {
     /// Save to `path` (a `.dawset` file), writing audio clips into `Samples` next to it.
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
@@ -490,6 +555,26 @@ mod tests {
         // A missing audio file: the clip is left out, with a warning.
         let (_, warnings) = Project::load(&path).unwrap();
         assert!(warnings.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn autosave_remembers_which_set_it_was() {
+        let dir = std::env::temp_dir().join(format!("daw-autosave-test-{}", std::process::id()));
+        assert!(find_autosave_in(&dir).is_none());
+        let mut p = Project {
+            tempo: 133.0,
+            ..Project::default()
+        };
+        let origin = Path::new("/somewhere/Song/Song.dawset");
+        write_autosave_in(&dir, &mut p, Some(origin)).unwrap();
+        let found = find_autosave_in(&dir).unwrap();
+        assert_eq!(found.origin.as_deref(), Some(origin));
+        assert!(found.age.as_secs() < 60);
+        assert_eq!(Project::load(&found.path).unwrap().0.tempo, 133.0);
+        // An untitled set: no origin.
+        write_autosave_in(&dir, &mut p, None).unwrap();
+        assert!(find_autosave_in(&dir).unwrap().origin.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
