@@ -4,14 +4,20 @@
 //!   holding to make it longer).
 //! - Drag a note to move it (in time and pitch); drag its right edge to change its
 //!   length.
-//! - Double-click or right-click a note, or press Delete with it selected, to remove it.
+//! - Shift-drag on an empty spot to select notes with a box; Shift-click a note to add
+//!   it to (or take it out of) the selection; Ctrl+A selects all, Esc none. Dragging
+//!   any selected note moves (or resizes) them all.
+//! - Double-click or right-click a note, or press Delete, to remove it (Delete removes
+//!   every selected note).
+//! - The velocity lane underneath: drag a note's bar up or down to make it louder or
+//!   softer (all selected notes together, if it's one of them).
 //! - Notes snap to the grid; hold Alt to place them freely.
 //! - Mouse wheel scrolls up and down; Shift+wheel scrolls sideways; Ctrl+wheel zooms.
 //!
 //! While you drag, the roll edits its own copy of the clip; when you let go it hands
 //! the finished clip back (`Output::commit`) to be sent to the engine in one go.
 
-use eframe::egui::{self, Color32, CursorIcon, Rect, Sense, Stroke, pos2, vec2};
+use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use engine::{ClipNote, MidiClip, clip::MIN_NOTE};
 
 use crate::keys;
@@ -22,6 +28,10 @@ const ROW_H: f32 = 12.0;
 const KEYS_W: f32 = 38.0;
 /// How close to a note's right end (pixels) counts as grabbing the end to resize it.
 const EDGE_PX: f32 = 6.0;
+/// Height of the velocity lane under the notes.
+const LANE_H: f32 = 52.0;
+/// How near a velocity bar (pixels) counts as grabbing it.
+const BAR_PX: f32 = 5.0;
 /// Velocity of new notes until one is picked up (then new notes copy it).
 const DEFAULT_VELOCITY: f32 = 0.8;
 
@@ -78,17 +88,66 @@ pub fn moved(orig: &ClipNote, beats: f64, notes: i32, length: f64) -> ClipNote {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Move a group of notes together by `beats` and `notes`, limited so the whole group
+/// stays inside the clip and the note range (so it keeps its shape at the edges).
+pub fn move_group(origs: &[ClipNote], beats: f64, notes: i32, length: f64) -> Vec<ClipNote> {
+    let min_start = origs.iter().map(|n| n.start).fold(f64::INFINITY, f64::min);
+    let max_start = origs
+        .iter()
+        .map(|n| n.start)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_note = origs.iter().map(|n| n.note as i32).min().unwrap_or(0);
+    let max_note = origs.iter().map(|n| n.note as i32).max().unwrap_or(127);
+    let beats = beats.clamp(-min_start, (length - MIN_NOTE - max_start).max(-min_start));
+    let notes = notes.clamp(-min_note, 127 - max_note);
+    origs
+        .iter()
+        .map(|n| moved(n, beats, notes, length))
+        .collect()
+}
+
+/// Lengthen (or shorten) a group of notes by the same amount the grabbed one changed.
+pub fn resize_group(origs: &[ClipNote], change: f64, length: f64) -> Vec<ClipNote> {
+    origs
+        .iter()
+        .map(|n| ClipNote {
+            length: (n.length + change).max(MIN_NOTE).min(length - n.start),
+            ..*n
+        })
+        .collect()
+}
+
+/// Indices of notes touching the box from beat `b0` to `b1` and note `n0` to `n1`.
+pub fn in_box(notes: &[ClipNote], b0: f64, b1: f64, n0: i32, n1: i32) -> Vec<usize> {
+    let (b0, b1) = (b0.min(b1), b0.max(b1));
+    let (n0, n1) = (n0.min(n1), n0.max(n1));
+    (0..notes.len())
+        .filter(|&i| {
+            let n = &notes[i];
+            n.end() > b0 && n.start < b1 && (n0..=n1).contains(&(n.note as i32))
+        })
+        .collect()
+}
+
+/// What a drag is doing. `group` lists the notes being changed: their indices in the
+/// working copy and how they were when the drag began.
+#[derive(Debug, Clone)]
 enum Drag {
     Move {
-        index: usize,
         grab_beat: f64,
         grab_note: i32,
-        orig: ClipNote,
+        group: Vec<(usize, ClipNote)>,
     },
     Resize {
-        index: usize,
-        orig: ClipNote,
+        grabbed: ClipNote,
+        group: Vec<(usize, ClipNote)>,
+    },
+    /// Shift-drag on an empty spot: select with a box (adding to `before`).
+    Select { from: Pos2, before: Vec<ClipNote> },
+    /// Dragging bars in the velocity lane.
+    Velocity {
+        grab_y: f32,
+        group: Vec<(usize, ClipNote)>,
     },
 }
 
@@ -107,8 +166,8 @@ pub struct PianoRoll {
     /// The clip being changed by a drag.
     working: Option<MidiClip>,
     drag: Option<Drag>,
-    /// The selected note (by value: indices change when notes are re-sorted).
-    selected: Option<ClipNote>,
+    /// The selected notes (by value: indices change when notes are re-sorted).
+    selected: Vec<ClipNote>,
     /// The note the last click created, so the second click of a double-click
     /// doesn't delete it straight away.
     just_created: Option<ClipNote>,
@@ -130,7 +189,7 @@ impl Default for PianoRoll {
             key: None,
             working: None,
             drag: None,
-            selected: None,
+            selected: Vec::new(),
             just_created: None,
             sounding: None,
             velocity: DEFAULT_VELOCITY,
@@ -140,6 +199,19 @@ impl Default for PianoRoll {
             top: 72.0,
         }
     }
+}
+
+/// The notes of `group` in `notes` (found by value), each with its index.
+fn group_of(notes: &[ClipNote], group: &[ClipNote]) -> Vec<(usize, ClipNote)> {
+    let mut taken = vec![false; notes.len()];
+    group
+        .iter()
+        .filter_map(|g| {
+            let i = (0..notes.len()).find(|&i| !taken[i] && notes[i] == *g)?;
+            taken[i] = true;
+            Some((i, notes[i]))
+        })
+        .collect()
 }
 
 impl PianoRoll {
@@ -158,8 +230,22 @@ impl PianoRoll {
         self.top = (middle + rows / 2.0).round().clamp(rows, 127.0);
         self.working = None;
         self.drag = None;
-        self.selected = None;
+        self.selected.clear();
         self.just_created = None;
+    }
+
+    /// The group a press on `notes[index]` drags: the whole selection if the note is
+    /// in it, otherwise (after selecting it alone) just that note.
+    fn grab_group(&mut self, notes: &[ClipNote], index: usize) -> Vec<(usize, ClipNote)> {
+        let n = notes[index];
+        if !self.selected.contains(&n) {
+            self.selected = vec![n];
+        }
+        let mut group = group_of(notes, &self.selected);
+        if !group.iter().any(|&(i, _)| i == index) {
+            group.push((index, n));
+        }
+        group
     }
 
     /// Draw and edit `clip`, which is in slot `key`. `playhead`: beats into the clip,
@@ -180,12 +266,22 @@ impl PianoRoll {
             self.key = Some(key);
             self.reset_view(clip, rows);
         }
-        let (outer, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        let keys_rect = Rect::from_min_max(outer.min, pos2(outer.left() + KEYS_W, outer.bottom()));
-        let rect = Rect::from_min_max(pos2(keys_rect.right() + 2.0, outer.top()), outer.max);
+        let (outer, _) = ui.allocate_exact_size(vec2(width, height + 4.0 + LANE_H), Sense::hover());
+        let keys_rect =
+            Rect::from_min_max(outer.min, pos2(outer.left() + KEYS_W, outer.top() + height));
+        let rect = Rect::from_min_max(
+            pos2(keys_rect.right() + 2.0, outer.top()),
+            pos2(outer.right(), outer.top() + height),
+        );
+        let lane = Rect::from_min_max(pos2(rect.left(), rect.bottom() + 4.0), outer.max);
         let response = ui.interact(
             rect,
             egui::Id::unique(("piano roll", key)),
+            Sense::click_and_drag(),
+        );
+        let lane_response = ui.interact(
+            lane,
+            egui::Id::unique(("velocity lane", key)),
             Sense::click_and_drag(),
         );
 
@@ -197,7 +293,7 @@ impl PianoRoll {
         self.top = self.top.clamp(rows.min(127.0), 127.0 + 1.0);
         let px_per_beat = rect.width() as f64 / self.view_beats;
         // Scrolling and zooming (and keep the page itself from scrolling too).
-        if response.hovered() {
+        if response.hovered() || lane_response.hovered() {
             let (scroll, mods, pointer) =
                 ui.input(|i| (i.smooth_scroll_delta, i.modifiers, i.pointer.hover_pos()));
             if scroll != egui::Vec2::ZERO {
@@ -215,7 +311,7 @@ impl PianoRoll {
                     self.view_start = self
                         .view_start
                         .clamp(0.0, (length - self.view_beats).max(0.0));
-                } else {
+                } else if response.hovered() {
                     self.top = (self.top + scroll.y / ROW_H).clamp(rows.min(127.0), 128.0);
                 }
                 ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
@@ -229,33 +325,54 @@ impl PianoRoll {
         let note_at = |y: f32| (top - (y - rect.top()) / ROW_H).ceil() as i32;
         let y_at = |note: i32| rect.top() + (top - note as f32) * ROW_H;
 
-        let snap = !ui.input(|i| i.modifiers.alt);
-        let grid = snap.then_some(self.grid);
+        let mods = ui.input(|i| i.modifiers);
+        let grid = (!mods.alt).then_some(self.grid);
         let edge = EDGE_PX as f64 / px_per_beat;
-        let pointer = response.interact_pointer_pos().or(response.hover_pos());
+        let pointer = response
+            .interact_pointer_pos()
+            .or(response.hover_pos())
+            .or(lane_response.interact_pointer_pos())
+            .or(lane_response.hover_pos());
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
 
-        // Press: grab a note, or make one.
-        let pressed =
-            response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
-        if pressed && let Some(p) = pointer {
+        // Press in the notes: grab a note (or the selection), make one, or start a box.
+        if primary_pressed
+            && response.is_pointer_button_down_on()
+            && let Some(p) = pointer
+        {
             let mut working = clip.clone();
             let (beat, note) = (beat_at(p.x), note_at(p.y));
             match hit(working.notes(), beat, note, edge) {
+                Some((index, _)) if mods.shift => {
+                    // Shift-click: add the note to the selection, or take it out.
+                    let n = working.notes()[index];
+                    match self.selected.iter().position(|s| *s == n) {
+                        Some(at) => {
+                            self.selected.remove(at);
+                        }
+                        None => self.selected.push(n),
+                    }
+                }
                 Some((index, part)) => {
-                    let orig = working.notes()[index];
-                    self.selected = Some(orig);
-                    self.velocity = orig.velocity;
+                    let n = working.notes()[index];
+                    self.velocity = n.velocity;
+                    let group = self.grab_group(working.notes(), index);
                     self.drag = Some(match part {
-                        Part::End => Drag::Resize { index, orig },
+                        Part::End => Drag::Resize { grabbed: n, group },
                         Part::Body => {
-                            start_sound(&mut self.sounding, orig.note, &mut out);
+                            start_sound(&mut self.sounding, n.note, &mut out);
                             Drag::Move {
-                                index,
                                 grab_beat: beat,
                                 grab_note: note,
-                                orig,
+                                group,
                             }
                         }
+                    });
+                }
+                None if mods.shift => {
+                    self.drag = Some(Drag::Select {
+                        from: p,
+                        before: self.selected.clone(),
                     });
                 }
                 None if (0..=127).contains(&note) && beat < length => {
@@ -270,51 +387,104 @@ impl PianoRoll {
                         velocity: self.velocity,
                     };
                     working.add_note(n);
-                    self.selected = Some(n);
+                    self.selected = vec![n];
                     self.just_created = Some(n);
                     start_sound(&mut self.sounding, n.note, &mut out);
                     self.drag = Some(Drag::Resize {
-                        index: working.notes().len() - 1,
-                        orig: n,
+                        grabbed: n,
+                        group: vec![(working.notes().len() - 1, n)],
                     });
                 }
-                None => {}
+                None => self.selected.clear(),
             }
-            self.working = Some(working);
+            // Only a drag needs a working copy (a Shift-click just changes the selection).
+            self.working = self.drag.is_some().then_some(working);
         }
 
-        // Drag: move or resize the grabbed note.
-        if let (Some(drag), Some(working), Some(p)) = (self.drag, self.working.as_mut(), pointer) {
+        // Press in the velocity lane: grab the nearest note's bar.
+        if primary_pressed
+            && lane_response.is_pointer_button_down_on()
+            && let Some(p) = pointer
+        {
+            let notes = clip.notes();
+            let nearest = (0..notes.len())
+                .map(|i| (i, (x_at(notes[i].start) - p.x).abs()))
+                .filter(|&(_, d)| d <= BAR_PX)
+                // Prefer selected notes where bars overlap (chords).
+                .min_by(|a, b| {
+                    let sel = |i: usize| !self.selected.contains(&notes[i]);
+                    (sel(a.0), a.1)
+                        .partial_cmp(&(sel(b.0), b.1))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            if let Some((index, _)) = nearest {
+                let group = self.grab_group(notes, index);
+                self.working = Some(clip.clone());
+                self.drag = Some(Drag::Velocity { grab_y: p.y, group });
+            }
+        }
+
+        // Drag: move, resize, select or change velocity.
+        if let (Some(drag), Some(p)) = (self.drag.clone(), pointer) {
             let (beat, note) = (beat_at(p.x), note_at(p.y));
-            let changed = match drag {
+            match drag {
+                Drag::Select { from, before } => {
+                    let notes = clip.notes();
+                    let mut selected = before;
+                    for i in in_box(notes, beat_at(from.x), beat, note_at(from.y), note) {
+                        if !selected.contains(&notes[i]) {
+                            selected.push(notes[i]);
+                        }
+                    }
+                    self.selected = selected;
+                }
                 Drag::Move {
-                    index: _,
                     grab_beat,
                     grab_note,
-                    orig,
-                } => moved(
-                    &orig,
-                    snap_delta(beat - grab_beat, grid),
-                    note - grab_note,
-                    length,
-                ),
-                Drag::Resize { orig, .. } => ClipNote {
-                    length: resized(&orig, beat, grid).min(length - orig.start),
-                    ..orig
-                },
-            };
-            let index = match drag {
-                Drag::Move { index, .. } | Drag::Resize { index, .. } => index,
-            };
-            if let Some(n) = working.notes_mut().get_mut(index) {
-                if n.note != changed.note {
-                    start_sound(&mut self.sounding, changed.note, &mut out);
+                    group,
+                } => {
+                    let origs: Vec<ClipNote> = group.iter().map(|g| g.1).collect();
+                    let new = move_group(
+                        &origs,
+                        snap_delta(beat - grab_beat, grid),
+                        note - grab_note,
+                        length,
+                    );
+                    if let Some(first) = new.first()
+                        && self.sounding != Some(first.note)
+                        && first.note != origs[0].note
+                    {
+                        start_sound(&mut self.sounding, first.note, &mut out);
+                    }
+                    self.apply(&group, new);
                 }
-                *n = changed;
-                if self.just_created.is_some() && matches!(drag, Drag::Resize { .. }) {
-                    self.just_created = Some(changed);
+                Drag::Resize { grabbed, group } => {
+                    let change =
+                        resized(&grabbed, beat, grid).min(length - grabbed.start) - grabbed.length;
+                    let origs: Vec<ClipNote> = group.iter().map(|g| g.1).collect();
+                    let new = resize_group(&origs, change, length);
+                    if let Some(j) = self.just_created
+                        && let Some(at) = origs.iter().position(|o| *o == grabbed)
+                        && grabbed.start == j.start
+                    {
+                        self.just_created = Some(new[at]);
+                    }
+                    self.apply(&group, new);
                 }
-                self.selected = Some(changed);
+                Drag::Velocity { grab_y, group } => {
+                    let change = (grab_y - p.y) / lane.height();
+                    let new = group
+                        .iter()
+                        .map(|&(_, n)| ClipNote {
+                            velocity: (n.velocity + change).clamp(0.01, 1.0),
+                            ..n
+                        })
+                        .collect();
+                    self.apply(&group, new);
+                    if let Some(&(_, n)) = group.first() {
+                        self.velocity = (n.velocity + change).clamp(0.01, 1.0);
+                    }
+                }
             }
         }
 
@@ -330,9 +500,29 @@ impl PianoRoll {
             }
         }
 
-        // Delete: double-click or right-click a note, or the Delete key.
+        // Keys: Ctrl+A selects all, Esc none, Delete removes the selection.
         let base = out.commit.as_ref().unwrap_or(clip);
-        let mut delete = None;
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        let mut delete: Vec<ClipNote> = Vec::new();
+        if !typing && self.drag.is_none() {
+            let (all, none, del) = ui.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::A),
+                    i.key_pressed(egui::Key::Escape),
+                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                )
+            });
+            if all {
+                self.selected = base.notes().to_vec();
+            }
+            if none {
+                self.selected.clear();
+            }
+            if del {
+                delete = self.selected.clone();
+            }
+        }
+        // Double-click or right-click a note: remove it.
         if (response.double_clicked() || response.secondary_clicked())
             && let Some(p) = pointer
             && let Some((index, _)) = hit(base.notes(), beat_at(p.x), note_at(p.y), 0.0)
@@ -340,36 +530,42 @@ impl PianoRoll {
             let n = base.notes()[index];
             let fresh = response.double_clicked() && self.just_created == Some(n);
             if !fresh {
-                delete = Some(n);
+                delete = vec![n];
             }
-        }
-        let typing = ui.ctx().memory(|m| m.focused().is_some());
-        if !typing
-            && self.drag.is_none()
-            && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
-            && let Some(n) = self.selected
-            && base.notes().contains(&n)
-        {
-            delete = Some(n);
         }
         if response.double_clicked() {
             self.just_created = None;
         }
-        if let Some(n) = delete {
+        if !delete.is_empty() {
             let mut edited = base.clone();
-            edited.notes_mut().retain(|x| *x != n);
-            self.selected = None;
-            out.commit = Some(edited);
+            let gone = group_of(edited.notes(), &delete);
+            let mut index = 0;
+            edited.notes_mut().retain(|_| {
+                let keep = !gone.iter().any(|&(i, _)| i == index);
+                index += 1;
+                keep
+            });
+            if edited.notes() != base.notes() {
+                self.selected.retain(|s| !delete.contains(s));
+                out.commit = Some(edited);
+            }
         }
 
-        // Cursor: arrows over a note's end, a hand over a note.
-        if self.drag.is_none()
-            && let Some(p) = response.hover_pos()
-        {
-            match hit(clip.notes(), beat_at(p.x), note_at(p.y), edge) {
-                Some((_, Part::End)) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
-                Some((_, Part::Body)) => ui.ctx().set_cursor_icon(CursorIcon::Grab),
-                None => {}
+        // Cursor: arrows over a note's end, a hand over a note, up/down on a bar.
+        if self.drag.is_none() {
+            if let Some(p) = response.hover_pos() {
+                match hit(clip.notes(), beat_at(p.x), note_at(p.y), edge) {
+                    Some((_, Part::End)) => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
+                    Some((_, Part::Body)) => ui.ctx().set_cursor_icon(CursorIcon::Grab),
+                    None => {}
+                }
+            } else if let Some(p) = lane_response.hover_pos()
+                && clip
+                    .notes()
+                    .iter()
+                    .any(|n| (x_at(n.start) - p.x).abs() <= BAR_PX)
+            {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
             }
         }
 
@@ -452,7 +648,7 @@ impl PianoRoll {
             }
             let fill = NOTE.gamma_multiply(0.45 + 0.55 * n.velocity);
             painter.rect_filled(r, 2.0, fill);
-            let stroke = if self.selected == Some(*n) {
+            let stroke = if self.selected.contains(n) {
                 Stroke::new(1.5, Color32::WHITE)
             } else {
                 Stroke::new(1.0, Color32::from_black_alpha(120))
@@ -484,7 +680,55 @@ impl PianoRoll {
             );
             ui.ctx().request_repaint();
         }
+        // The selection box.
+        if let (Some(Drag::Select { from, .. }), Some(p)) = (&self.drag, pointer) {
+            let r = Rect::from_two_pos(*from, p).intersect(rect);
+            painter.rect_filled(r, 0.0, Color32::from_white_alpha(18));
+            painter.rect_stroke(
+                r,
+                0.0,
+                Stroke::new(1.0, Color32::from_white_alpha(120)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        // The velocity lane: a bar per note, as tall as it's loud.
+        painter.rect_filled(lane, 2.0, Color32::from_gray(20));
+        painter.text(
+            pos2(keys_rect.right() - 3.0, lane.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "Vel",
+            egui::FontId::proportional(10.0),
+            visuals.weak_text_color(),
+        );
+        for n in shown.notes() {
+            let x = x_at(n.start);
+            if x < lane.left() - 1.0 || x > lane.right() + 1.0 {
+                continue;
+            }
+            let top = lane.bottom() - 2.0 - (lane.height() - 4.0) * n.velocity;
+            let selected = self.selected.contains(n);
+            let colour = if selected {
+                Color32::WHITE
+            } else {
+                NOTE.gamma_multiply(0.45 + 0.55 * n.velocity)
+            };
+            painter.vline(x + 1.0, top..=lane.bottom() - 2.0, Stroke::new(2.0, colour));
+            painter.circle_filled(pos2(x + 1.0, top), 2.5, colour);
+        }
         out
+    }
+
+    /// Put `new` notes in place of the `group` in the working copy, and select them.
+    fn apply(&mut self, group: &[(usize, ClipNote)], new: Vec<ClipNote>) {
+        let Some(working) = self.working.as_mut() else {
+            return;
+        };
+        for (&(i, _), n) in group.iter().zip(&new) {
+            if let Some(slot) = working.notes_mut().get_mut(i) {
+                *slot = *n;
+            }
+        }
+        self.selected = new;
     }
 }
 
@@ -550,5 +794,58 @@ mod tests {
         );
         assert!((resized(&n(1.0, 0.25, 60), 1.3, None) - 0.3).abs() < 1e-12);
         assert_eq!(resized(&n(1.0, 0.25, 60), 0.5, None), MIN_NOTE);
+    }
+
+    #[test]
+    fn groups_move_together_and_keep_their_shape_at_the_edges() {
+        let chord = [n(0.5, 1.0, 60), n(0.5, 1.0, 64), n(1.5, 1.0, 67)];
+        let m = move_group(&chord, 1.0, 2, 4.0);
+        assert_eq!(
+            m.iter().map(|x| (x.start, x.note)).collect::<Vec<_>>(),
+            [(1.5, 62), (1.5, 66), (2.5, 69)]
+        );
+        // Dragged too far left/down: stops when the first note hits the edge.
+        let m = move_group(&chord, -3.0, -100, 4.0);
+        assert_eq!(
+            m.iter().map(|x| (x.start, x.note)).collect::<Vec<_>>(),
+            [(0.0, 0), (0.0, 4), (1.0, 7)]
+        );
+        // Too far up: the top note stops at 127.
+        let m = move_group(&chord, 0.0, 100, 4.0);
+        assert_eq!(m[2].note, 127);
+        assert_eq!(m[0].note, 120);
+    }
+
+    #[test]
+    fn group_resize_changes_every_note_by_the_same_amount() {
+        let notes = [n(0.0, 1.0, 60), n(3.0, 0.5, 62)];
+        let r = resize_group(&notes, 0.75, 4.0);
+        assert_eq!(
+            (r[0].length, r[1].length),
+            (1.75, 1.0),
+            "the second is cut at the loop end"
+        );
+        let r = resize_group(&notes, -0.75, 4.0);
+        assert_eq!((r[0].length, r[1].length), (0.25, MIN_NOTE));
+    }
+
+    #[test]
+    fn box_selects_notes_it_touches() {
+        let notes = [n(0.0, 1.0, 60), n(1.0, 1.0, 64), n(3.0, 1.0, 60)];
+        assert_eq!(in_box(&notes, 0.5, 1.5, 59, 65), vec![0, 1]);
+        assert_eq!(
+            in_box(&notes, 1.5, 0.5, 65, 59),
+            vec![0, 1],
+            "dragged backwards"
+        );
+        assert_eq!(in_box(&notes, 2.0, 4.0, 60, 60), vec![2]);
+        assert!(in_box(&notes, 2.0, 2.9, 0, 127).is_empty());
+    }
+
+    #[test]
+    fn groups_are_found_by_value_even_with_duplicates() {
+        let notes = [n(0.0, 1.0, 60), n(0.0, 1.0, 60), n(1.0, 1.0, 62)];
+        let g = group_of(&notes, &[n(0.0, 1.0, 60), n(0.0, 1.0, 60)]);
+        assert_eq!(g.iter().map(|x| x.0).collect::<Vec<_>>(), [0, 1]);
     }
 }

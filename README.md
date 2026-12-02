@@ -147,11 +147,19 @@ Select a MIDI clip and its notes appear under the grid:
   it longer). New notes copy the velocity of the last note you touched.
 - **Drag** a note to move it (sideways in time, up and down in pitch); **drag its right end**
   to make it longer or shorter.
-- **Double-click** or **right-click** a note, or select it and press **Delete**, to remove it.
+- **Double-click** or **right-click** a note, or press **Delete**, to remove it (Delete removes
+  every selected note).
+- **Select several notes**: **Shift**-drag on an empty spot to draw a box, **Shift**-click a
+  note to add it to (or take it out of) the selection, **Ctrl+A** for all, **Esc** for none.
+  Dragging any selected note moves them all; dragging an end resizes them all.
+- **Velocity** (how hard each note is played): the bars under the notes. Drag one up or down;
+  with several notes selected, they all change together.
 - Notes snap to the **Grid** (1/4 … 1/32); hold **Alt** to place them freely.
 - You hear each note as you place or move it (on the clip's track).
 - Mouse wheel scrolls up and down, **Shift**+wheel sideways, **Ctrl**+wheel zooms in on time.
-- **Length** sets the loop length in bars.
+- **Length** sets the loop length in bars; the name box renames the clip.
+- **Undo / redo** any clip edit with **Ctrl+Z** / **Ctrl+Shift+Z** (or **Ctrl+Y**), or ↶ ↷ in
+  the clip panel: notes, velocity, quantize, length, name, deleting or adding a clip.
 
 ## Tracks
 

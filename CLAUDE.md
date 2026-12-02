@@ -65,7 +65,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 
 ### Current state (Clip View editor in progress)
 Clip View plan: (1) piano roll: add/move/resize/delete notes, grid snap, audition, scroll/zoom ✅ (2) velocity
-lane, multi-select (box, Shift-click), undo/redo (Ctrl+Z / Ctrl+Shift+Z), rename clips (3) audio clip settings:
+lane, multi-select (box, Shift-click), undo/redo (Ctrl+Z / Ctrl+Shift+Z), rename clips ✅ (3) audio clip settings:
 gain, original tempo, loop length.
 Agreed order (2026-12): milestone 7 (projects: save/load, export), then a **Clip View** editor (piano roll:
 draw/move/resize/delete notes, velocity, loop length; audio clip settings), then the Arrangement View.
@@ -250,7 +250,15 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   grab (Move/Resize) or create (floor-snapped, grid long, then Resize drag); edits a `working` clone, `tidy` +
   `Output::commit` on release (→ `set_clip`); double/right-click or Delete removes (not the note the first click
   of a double-click made); `Output::audition` → live NoteOn/Off on the selected track; wheel/Shift/Ctrl
-  scroll/zoom, consumed so the page doesn't scroll; Alt = no snap; selection by value), clip panel: Grid combo,
+  scroll/zoom, consumed so the page doesn't scroll; Alt = no snap; selection `Vec<ClipNote>` by value (`group_of`
+  finds indices, duplicates handled); `Drag::{Move, Resize, Select (Shift-drag box, adds to `before`), Velocity}`
+  act on the whole selection (`move_group` clamps the group's deltas so it keeps its shape, `resize_group`,
+  `in_box`; all unit-tested); Shift-click toggles; Ctrl+A / Esc / Delete; velocity lane (52 px under the roll,
+  grab the nearest bar ≤ 5 px, preferring selected; vertical drag = relative change)), clip panel: Grid combo,
+  name box, ↶ ↷; `ui/history.rs` (`History`: every clip-panel edit goes through `DawApp::edit_clip(i, scene,
+  clip, mergeable)` recording before/after (Arc-shared audio, cheap), max 100, mergeable edits to the same slot
+  within 600 ms join (Length drag, typing a name); undo/redo re-select the slot; Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y
+  (not while typing); cleared when a set is opened/new; recordings aren't undoable), `Clip::set_name`,
   New MIDI clip (1 bar, empty), `MidiClip::notes_mut`, `clip::MIN_NOTE` public, `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
