@@ -1,12 +1,13 @@
 //! Audio engine: everything that makes sound, with no UI code and no audio-device code.
 //! The `Instrument` trait lives here so the engine can host any instrument without
-//! knowing about specific ones. The mixer comes later.
+//! knowing about specific ones.
 
 pub mod audio_clip;
 pub mod clip;
 pub mod host;
 pub mod input;
 pub mod instrument;
+pub mod mixer;
 pub mod params;
 pub mod preset_file;
 pub mod record;

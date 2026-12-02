@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crossbeam_queue::ArrayQueue;
-use dsp::Smoother;
 
 use crate::audio_clip::FADE_SECONDS;
 use crate::clip::{Clip, ClipNote};
 use crate::input::InputSource;
+use crate::mixer::Strip;
 use crate::record::{AudioTake, RecordEvent, RecordState, Recorder};
 use crate::session::{ClipPlayer, ClipState, EventBuf, MAX_SCENES, Quantize};
 use crate::transport::{Metronome, Transport};
@@ -64,6 +64,18 @@ pub enum Command {
         track: usize,
         muted: bool,
     },
+    /// -1 = hard left, 0 = centre, 1 = hard right.
+    SetTrackPan {
+        track: usize,
+        pan: f32,
+    },
+    /// While any track is soloed, only soloed tracks are heard.
+    SetTrackSolo {
+        track: usize,
+        solo: bool,
+    },
+    /// Master volume as a linear gain.
+    SetMasterVolume(f32),
     /// Put a clip in a slot (None = empty it). The old one comes back as garbage.
     SetClip {
         track: usize,
@@ -84,7 +96,8 @@ pub enum Command {
     /// Stop every track's clip at the next quantise boundary.
     StopAllClips,
     SetLaunchQuantize(Quantize),
-    /// Stop clips, release notes and remove the instrument and clips from a track.
+    /// Stop clips, release notes, remove the instrument and clips from a track, and
+    /// put its volume, pan, mute and solo back to their defaults.
     ClearTrack(usize),
     /// Record into a slot. A MIDI clip records live notes: it must come from
     /// `MidiClip::for_recording` (new recording) or `for_overdub` (adding to the clip
@@ -142,9 +155,11 @@ pub struct HostShared {
     pub active_voices: AtomicU32,
     /// Sounding voices per track.
     pub track_voices: [AtomicU32; MAX_TRACKS],
-    /// Loudest output sample per track since the UI last read it (the UI resets them),
-    /// after the track's volume. For level meters.
-    pub track_peaks: [AtomicF32; MAX_TRACKS],
+    /// Loudest output sample per track, [left, right], since the UI last read it (the
+    /// UI resets them), after the track's volume and pan. For level meters.
+    pub track_peaks: [[AtomicF32; 2]; MAX_TRACKS],
+    /// The same for the master output.
+    pub master_peaks: [AtomicF32; 2],
     /// Loudest input sample since the UI last read it (the UI resets it to 0).
     pub input_peak: AtomicF32,
     /// Count of live-input hiccups (ran dry / skipped ahead).
@@ -170,7 +185,8 @@ impl HostShared {
             garbage: ArrayQueue::new(256),
             active_voices: AtomicU32::new(0),
             track_voices: std::array::from_fn(|_| AtomicU32::new(0)),
-            track_peaks: std::array::from_fn(|_| AtomicF32::new(0.0)),
+            track_peaks: std::array::from_fn(|_| [AtomicF32::new(0.0), AtomicF32::new(0.0)]),
+            master_peaks: [AtomicF32::new(0.0), AtomicF32::new(0.0)],
             input_peak: AtomicF32::new(0.0),
             input_glitches: AtomicU32::new(0),
             playing: AtomicBool::new(false),
@@ -200,22 +216,18 @@ const MAX_BLOCK: usize = 1024;
 const MAX_COMMANDS_PER_BLOCK: usize = 256;
 /// Most beats that can start within one block (999 BPM at 8 kHz is ~2).
 const MAX_BEATS_PER_BLOCK: usize = 16;
-/// How quickly volume and mute changes take effect (ms).
-const VOLUME_SMOOTH_MS: f32 = 5.0;
 /// `live_notes` value for "not held".
 const NO_TRACK: u8 = u8::MAX;
 
-/// One track: an instrument, its clips, plus its volume and mute.
+/// One track: an instrument, its clips, and its mixer settings.
 struct Track {
     instrument: Option<Box<dyn Instrument>>,
     clips: [Option<Box<Clip>>; MAX_SCENES],
     player: ClipPlayer,
-    volume: f32,
-    muted: bool,
+    /// Volume, pan, mute, solo.
+    strip: Strip,
     /// Pass the audio input through.
     monitor: bool,
-    /// The gain actually applied, gliding towards `volume` (or 0 when muted).
-    gain: Smoother,
 }
 
 impl Track {
@@ -224,16 +236,9 @@ impl Track {
             instrument: None,
             clips: std::array::from_fn(|_| None),
             player: ClipPlayer::new(),
-            volume: 1.0,
-            muted: false,
+            strip: Strip::new(sample_rate),
             monitor: false,
-            gain: Smoother::new(1.0, VOLUME_SMOOTH_MS, sample_rate),
         }
-    }
-
-    fn update_gain(&mut self) {
-        self.gain
-            .set_target(if self.muted { 0.0 } else { self.volume });
     }
 }
 
@@ -255,8 +260,10 @@ pub struct Host {
     count_in_bars: u32,
     /// Audio clip fade-out speed (gain per sample).
     fade_step: f32,
-    /// All tracks mixed, for one chunk.
-    mix: Vec<f32>,
+    /// All tracks mixed, for one chunk: [left, right].
+    mix: [Vec<f32>; 2],
+    /// The master channel (its pan is a balance control).
+    master: Strip,
     /// Holds one chunk of input audio, padded with silence if the caller ran short.
     in_scratch: Vec<f32>,
     /// Where live/looped input comes from (render CLI passes input directly instead).
@@ -293,7 +300,8 @@ impl Host {
             input_latency: 0,
             count_in_bars: 1,
             fade_step: (1.0 / (FADE_SECONDS * sample_rate as f64)) as f32,
-            mix: vec![0.0; MAX_BLOCK],
+            mix: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]],
+            master: Strip::new(sample_rate),
             in_scratch: vec![0.0; MAX_BLOCK],
             input: None,
             source_scratch: vec![0.0; MAX_BLOCK],
@@ -570,15 +578,50 @@ impl Host {
         if let Some(t) = self.tracks.get_mut(track)
             && gain.is_finite()
         {
-            t.volume = gain.clamp(0.0, 4.0);
-            t.update_gain();
+            t.strip.volume = gain.clamp(0.0, 4.0);
         }
+        self.update_strips();
     }
 
     pub fn set_track_mute(&mut self, track: usize, muted: bool) {
         if let Some(t) = self.tracks.get_mut(track) {
-            t.muted = muted;
-            t.update_gain();
+            t.strip.muted = muted;
+        }
+        self.update_strips();
+    }
+
+    pub fn set_track_pan(&mut self, track: usize, pan: f32) {
+        if let Some(t) = self.tracks.get_mut(track)
+            && pan.is_finite()
+        {
+            t.strip.pan = pan.clamp(-1.0, 1.0);
+        }
+        self.update_strips();
+    }
+
+    pub fn set_track_solo(&mut self, track: usize, solo: bool) {
+        if let Some(t) = self.tracks.get_mut(track) {
+            t.strip.solo = solo;
+        }
+        self.update_strips();
+    }
+
+    pub fn set_master_volume(&mut self, gain: f32) {
+        if gain.is_finite() {
+            self.master.volume = gain.clamp(0.0, 4.0);
+        }
+        self.master.update(false);
+    }
+
+    fn any_solo(&self) -> bool {
+        self.tracks.iter().any(|t| t.strip.solo)
+    }
+
+    /// Every track glides to its settings (solo on one track affects all the others).
+    fn update_strips(&mut self) {
+        let any_solo = self.any_solo();
+        for t in &mut self.tracks {
+            t.strip.update(any_solo);
         }
     }
 
@@ -590,10 +633,11 @@ impl Host {
 
     /// Settle every track's volume straight away (no glide), e.g. before starting.
     pub fn snap_volumes(&mut self) {
+        let any_solo = self.any_solo();
         for t in &mut self.tracks {
-            let target = if t.muted { 0.0 } else { t.volume };
-            t.gain.snap(target);
+            t.strip.snap(any_solo);
         }
+        self.master.snap(false);
     }
 
     fn instrument(&mut self, track: usize) -> Option<&mut Box<dyn Instrument>> {
@@ -701,6 +745,9 @@ impl Host {
                 }
                 Command::SetTrackVolume { track, gain } => self.set_track_volume(track, gain),
                 Command::SetTrackMute { track, muted } => self.set_track_mute(track, muted),
+                Command::SetTrackPan { track, pan } => self.set_track_pan(track, pan),
+                Command::SetTrackSolo { track, solo } => self.set_track_solo(track, solo),
+                Command::SetMasterVolume(gain) => self.set_master_volume(gain),
                 Command::SetClip { track, slot, clip } => {
                     if let Some(old) = self.set_clip(track, slot, clip) {
                         self.throw_away(Garbage::Clip(old));
@@ -757,6 +804,9 @@ impl Host {
                     t.player.stop_now(beat);
                     t.player.release_all(t.instrument.as_mut());
                     t.monitor = false;
+                    // Back to the mixer defaults (and its solo no longer counts).
+                    t.strip = Strip::new(self.sample_rate);
+                    self.update_strips();
                     if let Some(old) = self.set_instrument(track, None) {
                         self.throw_away(Garbage::Instrument(old));
                     }
@@ -853,8 +903,10 @@ impl Host {
                 buf[have.len()..].fill(0.0);
                 buf
             };
-            let mix = &mut self.mix[..frames];
-            mix.fill(0.0);
+            let [mix_l, mix_r] = &mut self.mix;
+            let (mix_l, mix_r) = (&mut mix_l[..frames], &mut mix_r[..frames]);
+            mix_l.fill(0.0);
+            mix_r.fill(0.0);
             let playing = self.transport.playing();
             let (b0, per) = (self.transport.beat(), self.transport.beats_per_sample());
             // While a slot is recorded, its audio isn't played (that would echo the
@@ -937,21 +989,30 @@ impl Host {
                         *b += x;
                     }
                 }
-                let mut peak = 0.0f32;
-                for (m, &s) in mix.iter_mut().zip(buf.iter()) {
-                    let s = s * track.gain.tick();
-                    peak = peak.max(s.abs());
-                    *m += s;
+                // Volume and pan: the mono track becomes a stereo pair.
+                let (mut peak_l, mut peak_r) = (0.0f32, 0.0f32);
+                for ((&s, l), r) in buf.iter().zip(mix_l.iter_mut()).zip(mix_r.iter_mut()) {
+                    let (gl, gr) = track.strip.tick();
+                    let (sl, sr) = (s * gl, s * gr);
+                    peak_l = peak_l.max(sl.abs());
+                    peak_r = peak_r.max(sr.abs());
+                    *l += sl;
+                    *r += sr;
                 }
-                let meter = &self.shared.track_peaks[t];
-                if peak > meter.get() {
-                    meter.set(peak);
-                }
+                raise_meter(&self.shared.track_peaks[t], [peak_l, peak_r]);
             }
-            Self::add_clicks(&mut self.transport, &mut self.metronome, mix);
-            for (frame, &s) in chunk.chunks_exact_mut(channels).zip(mix.iter()) {
-                frame.fill(s);
+            // The metronome goes into both sides.
+            Self::add_clicks(&mut self.transport, &mut self.metronome, mix_l, mix_r);
+            let (mut peak_l, mut peak_r) = (0.0f32, 0.0f32);
+            for (l, r) in mix_l.iter_mut().zip(mix_r.iter_mut()) {
+                let (gl, gr) = self.master.tick();
+                *l *= gl;
+                *r *= gr;
+                peak_l = peak_l.max(l.abs());
+                peak_r = peak_r.max(r.abs());
             }
+            raise_meter(&self.shared.master_peaks, [peak_l, peak_r]);
+            write_frames(chunk, channels, mix_l, mix_r);
         }
         let mut total = 0;
         for (t, track) in self.tracks.iter().enumerate() {
@@ -980,24 +1041,57 @@ impl Host {
 
     /// Move the transport on by one block and mix in metronome clicks, each starting on
     /// the exact sample its beat falls on.
-    fn add_clicks(transport: &mut Transport, metronome: &mut Metronome, mono: &mut [f32]) {
+    fn add_clicks(
+        transport: &mut Transport,
+        metronome: &mut Metronome,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) {
         // Collect beat positions in a fixed-size array (no allocation).
         let mut beats = [(0usize, false); MAX_BEATS_PER_BLOCK];
         let mut count = 0;
         let per_bar = transport.beats_per_bar() as i64;
-        transport.advance(mono.len(), |offset, n| {
+        transport.advance(left.len(), |offset, n| {
             if count < MAX_BEATS_PER_BLOCK {
                 beats[count] = (offset, n.rem_euclid(per_bar) == 0);
                 count += 1;
             }
         });
         let mut next = 0;
-        for (i, s) in mono.iter_mut().enumerate() {
+        for (i, (l, r)) in left.iter_mut().zip(right.iter_mut()).enumerate() {
             while next < count && beats[next].0 == i {
                 metronome.trigger(beats[next].1);
                 next += 1;
             }
-            *s += metronome.tick();
+            let click = metronome.tick();
+            *l += click;
+            *r += click;
+        }
+    }
+}
+
+/// Raise a [left, right] meter to these peaks (the UI lowers it when it reads it).
+fn raise_meter(meter: &[AtomicF32; 2], peaks: [f32; 2]) {
+    for (m, p) in meter.iter().zip(peaks) {
+        if p > m.get() {
+            m.set(p);
+        }
+    }
+}
+
+/// Write the stereo mix into an interleaved buffer: left and right go to the first two
+/// channels (any others stay silent); a mono output gets the average of the two.
+fn write_frames(out: &mut [f32], channels: usize, left: &[f32], right: &[f32]) {
+    let frames = out.chunks_exact_mut(channels).zip(left.iter().zip(right));
+    if channels == 1 {
+        for (frame, (&l, &r)) in frames {
+            frame[0] = 0.5 * (l + r);
+        }
+    } else {
+        for (frame, (&l, &r)) in frames {
+            frame[0] = l;
+            frame[1] = r;
+            frame[2..].fill(0.0);
         }
     }
 }
@@ -1156,6 +1250,46 @@ mod tests {
     }
 
     #[test]
+    fn pan_solo_and_master_shape_the_stereo_output() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        host.set_instrument(1, dummy());
+        host.set_track_pan(0, -1.0); // track 0 hard left
+        host.snap_volumes();
+        note_on(&shared, 60);
+        shared.send(Command::SelectTrack(1));
+        note_on(&shared, 62);
+        // Interleaved stereo: [L, R, L, R, ...]; a 3rd channel stays silent.
+        let mut buf = [1.0f32; 3 * 64];
+        host.process(&mut buf, 3);
+        let last = &buf[3 * 63..];
+        let side = 0.5 * std::f32::consts::SQRT_2;
+        assert!((last[0] - (side + 0.5)).abs() < 1e-5, "left {}", last[0]);
+        assert!((last[1] - 0.5).abs() < 1e-5, "right: only track 1");
+        assert_eq!(last[2], 0.0);
+        assert!(
+            shared.track_peaks[0][1].get() < 1e-6,
+            "meter: nothing right"
+        );
+
+        // Solo track 1: track 0 fades out.
+        host.set_track_solo(1, true);
+        host.snap_volumes();
+        let mut buf = [0.0f32; 2 * 64];
+        host.process(&mut buf, 2);
+        assert!((buf[126] - 0.5).abs() < 1e-5 && (buf[127] - 0.5).abs() < 1e-5);
+
+        // Master at half: everything halves; a mono output gets the average.
+        host.set_master_volume(0.5);
+        host.snap_volumes();
+        shared.master_peaks[0].set(0.0);
+        let mut mono = [0.0f32; 64];
+        host.process(&mut mono, 1);
+        assert!((mono[63] - 0.25).abs() < 1e-5, "{}", mono[63]);
+        assert!((shared.master_peaks[0].get() - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
     fn tracks_are_mixed_and_live_notes_go_to_the_selected_track() {
         let shared = HostShared::new();
         let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
@@ -1217,7 +1351,7 @@ mod tests {
             .fold(0.0, f32::max);
         assert!(biggest_step < 0.01, "step {biggest_step}");
         assert!((buf[4_799] - 0.25).abs() < 1e-4, "{}", buf[4_799]);
-        shared.track_peaks[0].set(0.0);
+        shared.track_peaks[0][0].set(0.0);
         shared.send(Command::SetTrackMute {
             track: 0,
             muted: true,
@@ -1225,7 +1359,7 @@ mod tests {
         host.process(&mut buf, 1);
         assert!(buf[4_799].abs() < 1e-4, "muted");
         assert!(
-            shared.track_peaks[0].get() <= 0.25,
+            shared.track_peaks[0][0].get() <= 0.25,
             "meter shows the track's level"
         );
         shared.send(Command::SetTrackMute {

@@ -5,7 +5,7 @@
 //! changed by sending commands (tagged with the track's engine `slot`).
 
 use eframe::egui;
-use engine::{Clip, Command, Host, HostShared};
+use engine::{AtomicF32, Clip, Command, Host, HostShared};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::knob::knob;
@@ -47,9 +47,12 @@ pub struct TrackUi {
     /// Hear the input through this track (audio tracks).
     pub monitor: bool,
     pub volume_db: f32,
+    /// -1 (left) ..= 1 (right).
+    pub pan: f32,
     pub muted: bool,
-    /// Meter level shown (peak, falling back slowly).
-    level: f32,
+    pub solo: bool,
+    /// Meter levels shown, [left, right].
+    pub level: [f32; 2],
 }
 
 impl TrackUi {
@@ -67,8 +70,10 @@ impl TrackUi {
             audio: false,
             monitor: false,
             volume_db: 0.0,
+            pan: 0.0,
             muted: false,
-            level: 0.0,
+            solo: false,
+            level: [0.0; 2],
         };
         t.reset_values();
         t.refresh_user_presets();
@@ -85,19 +90,17 @@ impl TrackUi {
     }
 
     pub fn gain(&self) -> f32 {
-        if self.volume_db <= MIN_DB {
-            0.0
-        } else {
-            10f32.powf(self.volume_db / 20.0)
-        }
+        db_to_gain(self.volume_db)
     }
 
-    /// Put this track (instrument with its values, volume, mute) on a fresh host,
-    /// before it starts running.
+    /// Put this track (instrument with its values, mixer settings, clips) on a fresh
+    /// host, before it starts running.
     pub fn set_up(&self, host: &mut Host, sample_rate: f32) {
         host.set_instrument(self.slot, self.build_instrument(sample_rate));
         host.set_track_volume(self.slot, self.gain());
+        host.set_track_pan(self.slot, self.pan);
         host.set_track_mute(self.slot, self.muted);
+        host.set_track_solo(self.slot, self.solo);
         for (scene, clip) in self.clips.iter().enumerate() {
             if let Some(clip) = clip {
                 host.set_clip(self.slot, scene, Some(Box::new(clip.clone())));
@@ -449,33 +452,111 @@ impl TrackUi {
         });
     }
 
-    /// Update the meter from the audio thread's peak (read and reset it), and return
-    /// the level to show.
-    pub fn read_meter(&mut self, shared: &HostShared) -> f32 {
-        let peak = &shared.track_peaks[self.slot];
-        self.level = peak.get().max(self.level * 0.85);
-        peak.set(0.0);
-        self.level
+    /// Update the meter from the audio thread's peaks.
+    pub fn read_meter(&mut self, shared: &HostShared) {
+        read_peaks(&shared.track_peaks[self.slot], &mut self.level);
     }
 }
 
-/// A small horizontal level meter: green, then yellow above -12 dB, red above -3 dB.
-pub fn meter(ui: &mut egui::Ui, level: f32, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+/// dB to linear gain; the bottom of the range ([`MIN_DB`]) is silent.
+pub fn db_to_gain(db: f32) -> f32 {
+    if db <= MIN_DB {
+        0.0
+    } else {
+        10f32.powf(db / 20.0)
+    }
+}
+
+/// Update meter levels from the audio thread's [left, right] peaks (read and reset
+/// them): jump up to a new peak, fall back slowly.
+pub fn read_peaks(peaks: &[AtomicF32; 2], level: &mut [f32; 2]) {
+    for (p, l) in peaks.iter().zip(level.iter_mut()) {
+        *l = p.get().max(*l * 0.85);
+        p.set(0.0);
+    }
+}
+
+/// A small stereo level meter (left bar above right): green, then yellow above
+/// -12 dB, red above -3 dB.
+pub fn meter(ui: &mut egui::Ui, level: [f32; 2], width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 7.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
-    let db = 20.0 * level.max(1e-6).log10();
-    let fill = ((db - MIN_DB) / -MIN_DB).clamp(0.0, 1.0);
-    if fill > 0.0 {
-        let colour = if db > -3.0 {
-            egui::Color32::from_rgb(230, 70, 60)
-        } else if db > -12.0 {
-            egui::Color32::from_rgb(230, 200, 60)
-        } else {
-            egui::Color32::from_rgb(90, 200, 100)
-        };
-        let mut bar = rect;
-        bar.set_width(rect.width() * fill);
-        painter.rect_filled(bar, 2.0, colour);
+    for (side, &level) in level.iter().enumerate() {
+        let db = 20.0 * level.max(1e-6).log10();
+        let fill = ((db - MIN_DB) / -MIN_DB).clamp(0.0, 1.0);
+        if fill > 0.0 {
+            let colour = if db > -3.0 {
+                egui::Color32::from_rgb(230, 70, 60)
+            } else if db > -12.0 {
+                egui::Color32::from_rgb(230, 200, 60)
+            } else {
+                egui::Color32::from_rgb(90, 200, 100)
+            };
+            let top = rect.top() + side as f32 * 4.0;
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), top),
+                egui::vec2(rect.width() * fill, 3.0),
+            );
+            painter.rect_filled(bar, 1.0, colour);
+        }
     }
+}
+
+/// A dB value box for volumes: drag to change, double-click for 0 dB. Returns true
+/// when the value changed.
+pub fn volume_box(ui: &mut egui::Ui, db: &mut f32) -> bool {
+    let r = ui.add(
+        egui::DragValue::new(db)
+            .range(MIN_DB..=MAX_DB)
+            .speed(0.3)
+            .max_decimals(1)
+            .custom_formatter(|db, _| {
+                if db <= MIN_DB as f64 {
+                    "-inf dB".into()
+                } else {
+                    format!("{db:.1} dB")
+                }
+            }),
+    );
+    if r.double_clicked() {
+        *db = 0.0;
+    }
+    r.changed() || r.double_clicked()
+}
+
+/// A pan value box: "50L" .. "C" .. "50R" (like Ableton), double-click to centre.
+pub fn pan_box(ui: &mut egui::Ui, pan: &mut f32) -> bool {
+    let r = ui
+        .add(
+            egui::DragValue::new(pan)
+                .range(-1.0..=1.0)
+                .speed(0.01)
+                .custom_formatter(|p, _| {
+                    let n = (p * 50.0).round();
+                    if n == 0.0 {
+                        "C".into()
+                    } else if n < 0.0 {
+                        format!("{}L", -n)
+                    } else {
+                        format!("{n}R")
+                    }
+                })
+                .custom_parser(|text| {
+                    let t = text.trim().to_ascii_uppercase();
+                    if t == "C" {
+                        return Some(0.0);
+                    }
+                    let (num, sign) = match t.strip_suffix('L') {
+                        Some(n) => (n, -1.0),
+                        None => (t.strip_suffix('R').unwrap_or(&t), 1.0),
+                    };
+                    num.trim().parse::<f64>().ok().map(|n| sign * n / 50.0)
+                }),
+        )
+        .on_hover_text("Pan (double-click to centre)");
+    if r.double_clicked() {
+        *pan = 0.0;
+    }
+    r.changed() || r.double_clicked()
 }

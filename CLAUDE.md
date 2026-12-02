@@ -63,11 +63,11 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 5 in progress: Session View)
-Milestone 5 plan: (1) transport + metronome ✅ (2) multiple tracks, each with its own instrument ✅
-(3) MIDI clips + clip grid, quantised launch (next bar), scenes ✅ (4) record MIDI into clips (count-in,
-overdub) ✅ (5) audio clips (record input into slots) ✅ (6) grid controllers (Launchpad / APC Mini) ✅
-(untested on hardware so far).
+### Current state (milestone 6 in progress: mixer and effects)
+Milestone 5 (Session View) is done; grid controllers are untested on hardware so far.
+Milestone 6 plan: (1) stereo mixer: pan, solo, master ✅ (2) `Effect` trait + per-track effect chain +
+filter, distortion/bitcrush + `render effect` (3) delay + reverb (4) sends/returns (2 return tracks)
+(5) mixer polish: peak hold, clip lights.
 
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
   at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
@@ -88,7 +88,11 @@ overdub) ✅ (5) audio clips (record input into slots) ✅ (6) grid controllers 
   got its note-on (`live_notes`), so switching tracks never sticks notes. `set_instrument/set_track_volume/...`
   methods set up a fresh Host before it starts. Per-track `track_peaks`/`track_voices` atomics. Handles sustain
   pedal, sends swapped-out instruments (incl. ones sent to a nonexistent track) and inputs back on
-  `HostShared.garbage` (`Garbage` enum) to be freed by the UI; optional `InputSource` set by `Command::SetInput`:
+  `HostShared.garbage` (`Garbage` enum) to be freed by the UI; the mix is **stereo**: `mixer::Strip` per track
+  (volume, pan (equal-power `pan_gains`, centre = unity, hard side +3 dB), mute, solo → two smoothed gains;
+  any solo silences unsoloed tracks; `ClearTrack` resets it) + master `Strip`; `SetTrackPan/SetTrackSolo/
+  SetMasterVolume`; `track_peaks[t] = [L, R]`, `master_peaks`; output L/R to channels 0/1 (others silent),
+  mono device gets (L+R)/2; metronome goes into both sides before the master; optional `InputSource` set by `Command::SetInput`:
   `Live` (rtrb ring buffer from a mic thread, adaptive jitter buffer: safety level doubles when dry, unused delay
   trimmed with a crossfade every 0.5 s, relaxes every 10 s) or `Loop` (WAV in memory); `input_peak`/`input_glitches`
   atomics for the UI); `clip::MidiClip` (name, loop length in beats, notes
@@ -149,7 +153,8 @@ overdub) ✅ (5) audio clips (record input into slots) ✅ (6) grid controllers 
   playing, Z/X octave), `presets.rs` (user presets in `directories` data dir `presets/<instrument>/*.json`),
   `platform.rs` (all `#[cfg]` OS-specific code, e.g. open folder), `transport.rs` (top bar: play/stop + space,
   BPM drag + tap tempo, beats/bar, metronome, bar.beat + beat lights; re-sent with `apply` when a new Host starts), `track.rs` (`TrackUi`: one track's instrument, preset/knob values,
-  clips (`SCENES` = 8 shown), volume dB + mute, meter; `set_up` rebuilds it all on a new Host), `ui.rs`
+  clips (`SCENES` = 8 shown), volume dB, pan, mute, solo (Ctrl-click = exclusive), stereo meter
+  (`read_peaks`, `meter`, `volume_box`, `pan_box` helpers; master volume + meter under the scene column); `set_up` rebuilds it all on a new Host), `ui.rs`
   (collapsible device/MIDI/input setup, then the grid, clip panel and selected track's editor) with child
   module `ui/session.rs` (clip grid: track columns of painted clip cells (green = playing + progress, flashing =
   pending), ■ stop per track, scene ▶ column + ■ All; clip panel: add example / load or drop .mid into the
@@ -175,7 +180,7 @@ overdub) ✅ (5) audio clips (record input into slots) ✅ (6) grid controllers 
   `input.rs`, padded to full length; demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
   timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
   "ends silent" check), `render session [--bpm --metronome]` (`session.rs`: 4 tracks of example
-  clips, 3 scenes launched just before bar lines, stop all), `render audio-loop --input v.wav` (`audio_loop.rs`:
+  clips, panned, 3 scenes launched just before bar lines, stop all; **stereo** WAV, prints L/R balance), `render audio-loop --input v.wav` (`audio_loop.rs`:
   records 2 bars of input into an audio clip over the Bass clip, checks the take equals the input sample for
   sample, loops it 3x), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
   lands within half a sample of its beat), `render demo-midi --out x.mid`, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables

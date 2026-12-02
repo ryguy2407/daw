@@ -106,6 +106,7 @@ impl DawApp {
         let mut remove = None;
         let mut clicked_cell = None;
         let mut stop_track = None;
+        let mut solo_clicked = None;
         let can_remove = self.tracks.len() > 1;
         let rec = RecordState::unpack(self.shared.record_state.load(Ordering::Relaxed));
         let per_bar = self.transport.beats_per_bar();
@@ -115,7 +116,7 @@ impl DawApp {
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 for (i, t) in self.tracks.iter_mut().enumerate() {
-                    let level = t.read_meter(&self.shared);
+                    t.read_meter(&self.shared);
                     let state =
                         ClipState::unpack(self.shared.clip_states[t.slot].load(Ordering::Relaxed));
                     let position = self.shared.clip_positions[t.slot].get();
@@ -178,39 +179,40 @@ impl DawApp {
                                 stop_track = Some(t.slot);
                             }
                             ui.add_space(4.0);
-                            track::meter(ui, level, TRACK_WIDTH);
+                            track::meter(ui, t.level, TRACK_WIDTH);
                             ui.horizontal(|ui| {
-                                let vol = ui.add(
-                                    egui::DragValue::new(&mut t.volume_db)
-                                        .range(track::MIN_DB..=track::MAX_DB)
-                                        .speed(0.3)
-                                        .max_decimals(1)
-                                        .custom_formatter(|db, _| {
-                                            if db <= track::MIN_DB as f64 {
-                                                "-inf dB".into()
-                                            } else {
-                                                format!("{db:.1} dB")
-                                            }
-                                        }),
-                                );
-                                if vol.double_clicked() {
-                                    t.volume_db = 0.0;
-                                }
-                                if vol.changed() || vol.double_clicked() {
+                                if track::volume_box(ui, &mut t.volume_db) {
                                     self.shared.send(Command::SetTrackVolume {
                                         track: t.slot,
                                         gain: t.gain(),
                                     });
                                 }
+                                if track::pan_box(ui, &mut t.pan) {
+                                    self.shared.send(Command::SetTrackPan {
+                                        track: t.slot,
+                                        pan: t.pan,
+                                    });
+                                }
+                            });
+                            ui.horizontal(|ui| {
                                 if ui
-                                    .toggle_value(&mut t.muted, "M")
-                                    .on_hover_text("Mute")
+                                    .toggle_value(&mut t.muted, "Mute")
+                                    .on_hover_text("Silence this track")
                                     .changed()
                                 {
                                     self.shared.send(Command::SetTrackMute {
                                         track: t.slot,
                                         muted: t.muted,
                                     });
+                                }
+                                if ui
+                                    .toggle_value(&mut t.solo, "Solo")
+                                    .on_hover_text(
+                                        "Hear only soloed tracks (Ctrl-click: solo only this one)",
+                                    )
+                                    .changed()
+                                {
+                                    solo_clicked = Some((i, ui.input(|i| i.modifiers.command)));
                                 }
                             });
                         });
@@ -243,6 +245,7 @@ impl DawApp {
                         {
                             self.shared.send(Command::StopAllClips);
                         }
+                        self.master_strip(ui);
                     });
                 });
 
@@ -252,6 +255,9 @@ impl DawApp {
             });
         });
 
+        if let Some((i, exclusive)) = solo_clicked {
+            self.solo_track(i, exclusive);
+        }
         if let Some(slot) = stop_track {
             self.shared.send(Command::StopClip { track: slot });
         }
@@ -292,6 +298,43 @@ impl DawApp {
     /// MIDI tracks record into the selected slot: a new clip if it's empty, an overdub
     /// if it has one. Audio tracks record the input into the selected slot if it's
     /// empty, else the track's first empty slot.
+    /// The master channel, at the bottom of the scene column (lined up with the
+    /// tracks' mixer controls).
+    fn master_strip(&mut self, ui: &mut egui::Ui) {
+        track::read_peaks(&self.shared.master_peaks, &mut self.master_level);
+        ui.add_space(4.0);
+        track::meter(ui, self.master_level, SCENE_WIDTH);
+        if track::volume_box(ui, &mut self.master_db) {
+            self.shared
+                .send(Command::SetMasterVolume(track::db_to_gain(self.master_db)));
+        }
+        ui.weak("Master");
+    }
+
+    /// The Solo button on `tracks[i]` was toggled. `exclusive` (Ctrl/Cmd held): that
+    /// track becomes the only soloed one.
+    fn solo_track(&mut self, i: usize, exclusive: bool) {
+        if exclusive {
+            let on = self.tracks[i].solo;
+            for (j, t) in self.tracks.iter_mut().enumerate() {
+                let want = j == i && on;
+                if t.solo != want || j == i {
+                    t.solo = want;
+                    self.shared.send(Command::SetTrackSolo {
+                        track: t.slot,
+                        solo: want,
+                    });
+                }
+            }
+        } else {
+            let t = &self.tracks[i];
+            self.shared.send(Command::SetTrackSolo {
+                track: t.slot,
+                solo: t.solo,
+            });
+        }
+    }
+
     pub(super) fn toggle_record(&mut self) {
         if RecordState::unpack(self.shared.record_state.load(Ordering::Relaxed)).is_some() {
             self.shared.send(Command::StopRecording);

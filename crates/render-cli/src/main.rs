@@ -284,7 +284,7 @@ fn render_tone(
     });
     let elapsed = start.elapsed().as_secs_f64();
 
-    write_wav(out, &audio, sample_rate)?;
+    write_wav(out, &audio, 1, sample_rate)?;
     println!(
         "Wrote {} ({seconds} s, {sample_rate} Hz, mono, 32-bit float)",
         out.display()
@@ -350,7 +350,7 @@ fn render_metronome(
         }
     });
     let elapsed = start.elapsed().as_secs_f64();
-    write_wav(out, &audio, sample_rate)?;
+    write_wav(out, &audio, 1, sample_rate)?;
     println!(
         "Wrote {} ({bars} bars of {beats_per_bar} at {bpm} BPM; {:.0}x real time)",
         out.display(),
@@ -406,7 +406,7 @@ fn load_song(midi: Option<&Path>, transpose: i32, tempo: Option<f64>) -> Result<
 
 fn write_test_voice(sample_rate: u32, out: &Path) -> Result<bool, String> {
     let (audio, chords) = voice::generate(sample_rate);
-    write_wav(out, &audio, sample_rate)?;
+    write_wav(out, &audio, 1, sample_rate)?;
     let midi = out.with_extension("mid");
     // At 60 BPM one beat is one second, so the chords' times (in seconds) carry over.
     std::fs::write(&midi, song::pattern_to_midi(&chords, 60.0))
@@ -602,7 +602,7 @@ fn render_one(
     });
     let elapsed = start.elapsed().as_secs_f64();
 
-    write_wav(out, &audio, sample_rate)?;
+    write_wav(out, &audio, 1, sample_rate)?;
     let seconds = total as f64 / sample_rate as f64;
     let voice_seconds = voice_samples as f64 / sample_rate as f64;
     println!(
@@ -700,9 +700,10 @@ fn check_file(path: &Path, expect_silent_end: bool) -> Result<bool, String> {
     Ok(passed)
 }
 
-fn write_wav(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
+/// Write a 32-bit float WAV. `samples` are interleaved if `channels` > 1.
+fn write_wav(path: &Path, samples: &[f32], channels: u16, sample_rate: u32) -> Result<(), String> {
     let spec = hound::WavSpec {
-        channels: 1,
+        channels,
         sample_rate,
         bits_per_sample: 32,
         // Float WAVs keep values above 1.0 instead of silently clamping them, so the

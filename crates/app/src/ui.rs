@@ -11,7 +11,7 @@ use crate::audio::{self, AudioDevice, AudioOutput};
 use crate::controller::{Controller, Model};
 use crate::input::InputPanel;
 use crate::screenshot::Screenshot;
-use crate::track::TrackUi;
+use crate::track::{self, TrackUi};
 
 mod controller;
 mod session;
@@ -51,6 +51,9 @@ pub struct DawApp {
 
     /// The tracks, left to right. Each knows its engine slot.
     tracks: Vec<TrackUi>,
+    /// Master volume (dB) and meter levels.
+    master_db: f32,
+    master_level: [f32; 2],
     /// Index into `tracks` of the track being edited and played live.
     current: usize,
     /// The clip slot clicked last: (track slot, scene).
@@ -91,6 +94,8 @@ impl DawApp {
             input: InputPanel::new(),
             transport: TransportPanel::new(),
             tracks: vec![TrackUi::new(0, &INSTRUMENTS[0])],
+            master_db: 0.0,
+            master_level: [0.0; 2],
             current: 0,
             selected_clip: None,
             midi_path: String::new(),
@@ -132,6 +137,7 @@ impl DawApp {
         self.settle_open_recordings();
         let shared = self.shared.clone();
         let (tracks, current) = (&self.tracks, self.tracks[self.current].slot);
+        let master_gain = track::db_to_gain(self.master_db);
         let result = AudioOutput::start(&dev.device, |sr| {
             // A fresh engine: put every track back on it before it starts.
             let mut host = Host::new(None, shared, sr);
@@ -139,6 +145,7 @@ impl DawApp {
                 t.set_up(&mut host, sr);
             }
             host.select_track(current);
+            host.set_master_volume(master_gain);
             host.snap_volumes();
             host
         });
@@ -332,16 +339,9 @@ impl DawApp {
         let Some(slot) = (0..MAX_TRACKS).find(|s| self.tracks.iter().all(|t| t.slot != *s)) else {
             return;
         };
+        // (A removed track's engine slot was put back to the mixer defaults, which a
+        // new track starts with.)
         let track = TrackUi::new(slot, &INSTRUMENTS[0]);
-        // The engine slot may have been used by a removed track: reset its volume.
-        self.shared.send(Command::SetTrackVolume {
-            track: slot,
-            gain: track.gain(),
-        });
-        self.shared.send(Command::SetTrackMute {
-            track: slot,
-            muted: false,
-        });
         self.tracks.push(track);
         self.select_track(self.tracks.len() - 1);
         self.send_instrument(self.current);

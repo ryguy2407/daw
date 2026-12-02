@@ -122,7 +122,8 @@ directly). If takes sound late against the beat, raise **Recording offset** unde
 also **Load** (or type the path of) a `.wav` into an empty slot. Audio clips follow the tempo like a
 record: faster tempo = faster and higher.
 
-Try it in WSL without hearing it: `render session --metronome --out renders/session.wav`, and
+Try it in WSL without hearing it: `render session --metronome --out renders/session.wav` (stereo,
+with the tracks panned), and
 `render audio-loop --input renders/voice.wav --out renders/audio-loop.wav` (records two bars of
 the test voice over a bass line, then loops them).
 
@@ -138,8 +139,10 @@ blue/yellow = MIDI clip, orange = audio clip, green = playing, flashing = waitin
 
 Each track column has its own instrument. Click a track's name to select it: the computer
 keyboard and MIDI keyboard play the selected track, and its instrument and knobs show below.
-Drag the dB value to set the track's volume (double-click for 0 dB), **M** mutes it, **✕**
-removes it, and **+ Track** adds one (up to 16). **Panic** silences every track.
+Under each track: a stereo level meter, the volume in dB and the pan (**50L** … **C** … **50R**;
+drag them, double-click to reset), **Mute**, and **Solo** (only soloed tracks are heard;
+Ctrl-click solos just that one). **Master** under the scenes sets the overall volume. **✕**
+removes a track, and **+ Track** adds one (up to 16). **Panic** silences every track.
 
 ## Presets
 

@@ -103,7 +103,7 @@ pub fn render(input: &[f32], bpm: f64, sample_rate: u32, out: &Path) -> Result<(
     }
     println!("Recording check: {want} samples match the input exactly");
 
-    super::write_wav(out, &audio, sample_rate)?;
+    super::write_wav(out, &audio, 1, sample_rate)?;
     let secs = total as f64 / sample_rate as f64;
     println!(
         "Wrote {} ({secs:.1} s at {bpm} BPM: bars 1-2 record the input (heard live), \
