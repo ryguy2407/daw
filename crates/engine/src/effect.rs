@@ -1,0 +1,316 @@
+//! Effects: things that change the sound passing through a track (filters,
+//! distortion, delay, reverb...), and the chain of them each track has.
+//!
+//! Effects work in stereo, in place: they get a block of left and right samples and
+//! overwrite them with the result. Like instruments, they're built off the audio
+//! thread (from the `effects` crate's registry) and handed over in a `Box`.
+
+use dsp::Smoother;
+
+use crate::instrument::{ParamDef, Preset, preset_values};
+
+/// A sound processor on a track.
+///
+/// Everything except construction runs on the audio thread and must follow the
+/// real-time rules: no allocation, locks, I/O or printing.
+pub trait Effect: Send {
+    fn name(&self) -> &str;
+    /// Parameter `id`s used by `set_param` are indices into this slice.
+    fn params(&self) -> &'static [ParamDef];
+    fn set_sample_rate(&mut self, sr: f32);
+    /// `value` is in the parameter's own units, clamped to its range.
+    fn set_param(&mut self, id: usize, value: f32);
+    /// Process a block of stereo audio in place. Both slices are the same length.
+    fn process(&mut self, left: &mut [f32], right: &mut [f32]);
+    /// Forget everything (filter memory, delay lines), e.g. on Panic.
+    fn reset(&mut self);
+}
+
+/// Set an effect's parameters from a preset (unlisted ones get their defaults).
+/// Returns the preset's unknown keys (likely typos).
+pub fn apply_effect_preset(effect: &mut dyn Effect, preset: &Preset) -> Vec<&'static str> {
+    let params = effect.params();
+    preset_values(params, preset, |i, v| effect.set_param(i, v))
+}
+
+/// Most effects on one track.
+pub const MAX_EFFECTS: usize = 8;
+/// Turning an effect on or off crossfades over about this long (ms), so it doesn't click.
+const BYPASS_MS: f32 = 10.0;
+/// The chain processes at most this many frames at a time (longer blocks are split).
+const CHAIN_BLOCK: usize = 1024;
+
+struct Slot {
+    effect: Box<dyn Effect>,
+    /// How much of the effect is heard: glides to 1 (on) or 0 (off/bypassed).
+    wet: Smoother,
+}
+
+/// A track's effects, in order: the sound goes through the first, then the second...
+///
+/// Slots are a fixed array (filled from the front), so adding, removing and reordering
+/// effects only moves pointers around: nothing is allocated on the audio thread.
+pub struct EffectChain {
+    slots: [Option<Slot>; MAX_EFFECTS],
+    /// The sound before an effect, for crossfading while it's turned on or off.
+    dry: [Vec<f32>; 2],
+    sample_rate: f32,
+}
+
+impl EffectChain {
+    /// Allocates: call off the audio thread.
+    pub fn new(sample_rate: f32) -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+            dry: [vec![0.0; CHAIN_BLOCK], vec![0.0; CHAIN_BLOCK]],
+            sample_rate,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.iter().take_while(|s| s.is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots[0].is_none()
+    }
+
+    /// Put an effect at `index` (or the end, if past it), moving later ones along.
+    /// When the chain is full the effect is handed back.
+    pub fn insert(
+        &mut self,
+        index: usize,
+        mut effect: Box<dyn Effect>,
+    ) -> Result<(), Box<dyn Effect>> {
+        let len = self.len();
+        if len == MAX_EFFECTS {
+            return Err(effect);
+        }
+        effect.set_sample_rate(self.sample_rate);
+        let index = index.min(len);
+        // [a, b, c, None] with index 1 -> [a, None, b, c] -> [a, new, b, c].
+        self.slots[index..=len].rotate_right(1);
+        self.slots[index] = Some(Slot {
+            effect,
+            wet: Smoother::new(1.0, BYPASS_MS / 3.0, self.sample_rate),
+        });
+        Ok(())
+    }
+
+    /// Take out the effect at `index`, moving later ones up.
+    pub fn remove(&mut self, index: usize) -> Option<Box<dyn Effect>> {
+        let len = self.len();
+        if index >= len {
+            return None;
+        }
+        let slot = self.slots[index].take();
+        self.slots[index..len].rotate_left(1);
+        slot.map(|s| s.effect)
+    }
+
+    /// Move the effect at `from` to position `to` (the others keep their order).
+    pub fn move_effect(&mut self, from: usize, to: usize) {
+        let len = self.len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        if from < to {
+            self.slots[from..=to].rotate_left(1);
+        } else {
+            self.slots[to..=from].rotate_right(1);
+        }
+    }
+
+    pub fn set_param(&mut self, index: usize, id: usize, value: f32) {
+        if let Some(Some(slot)) = self.slots.get_mut(index) {
+            let Some(p) = slot.effect.params().get(id) else {
+                return;
+            };
+            if value.is_finite() {
+                slot.effect.set_param(id, value.clamp(p.min, p.max));
+            }
+        }
+    }
+
+    /// Turn an effect on, or off (bypassed: the sound passes by it unchanged).
+    pub fn set_enabled(&mut self, index: usize, on: bool) {
+        if let Some(Some(slot)) = self.slots.get_mut(index) {
+            slot.wet.set_target(if on { 1.0 } else { 0.0 });
+        }
+    }
+
+    /// Like [`set_enabled`](Self::set_enabled), but immediately (before playback).
+    pub fn snap_enabled(&mut self, index: usize, on: bool) {
+        if let Some(Some(slot)) = self.slots.get_mut(index) {
+            slot.wet.snap(if on { 1.0 } else { 0.0 });
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for slot in self.slots.iter_mut().flatten() {
+            slot.effect.reset();
+        }
+    }
+
+    /// Remove every effect, passing each to `f` (to be freed elsewhere).
+    pub fn take_all(&mut self, mut f: impl FnMut(Box<dyn Effect>)) {
+        for slot in &mut self.slots {
+            if let Some(s) = slot.take() {
+                f(s.effect);
+            }
+        }
+    }
+
+    /// Run the sound through every effect in turn. Real-time safe.
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.is_empty() {
+            return;
+        }
+        for (l, r) in left
+            .chunks_mut(CHAIN_BLOCK)
+            .zip(right.chunks_mut(CHAIN_BLOCK))
+        {
+            self.process_block(l, r);
+        }
+    }
+
+    fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let n = left.len().min(right.len());
+        let (left, right) = (&mut left[..n], &mut right[..n]);
+        let [dry_l, dry_r] = &mut self.dry;
+        for slot in self.slots.iter_mut().map_while(Option::as_mut) {
+            if slot.wet.is_settled() {
+                if slot.wet.current() == 0.0 {
+                    continue; // bypassed
+                }
+                slot.effect.process(left, right);
+                continue;
+            }
+            // Being turned on or off: blend between the sound before and after it.
+            dry_l[..n].copy_from_slice(left);
+            dry_r[..n].copy_from_slice(right);
+            slot.effect.process(left, right);
+            for i in 0..n {
+                let g = slot.wet.tick();
+                left[i] = dry_l[i] + (left[i] - dry_l[i]) * g;
+                right[i] = dry_r[i] + (right[i] - dry_r[i]) * g;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Multiplies by its `gain` param (id 0) and adds `id` (its label) to the left
+    /// side's first sample, so tests can see the order effects ran in.
+    pub struct Gain {
+        pub gain: f32,
+        pub label: f32,
+    }
+
+    pub fn gain(label: f32) -> Box<dyn Effect> {
+        Box::new(Gain { gain: 1.0, label })
+    }
+
+    const PARAMS: &[ParamDef] = &[ParamDef::new(
+        "gain",
+        "Gain",
+        0.0,
+        4.0,
+        1.0,
+        crate::Unit::None,
+        crate::Curve::Linear,
+    )];
+
+    impl Effect for Gain {
+        fn name(&self) -> &str {
+            "gain"
+        }
+        fn params(&self) -> &'static [ParamDef] {
+            PARAMS
+        }
+        fn set_sample_rate(&mut self, _: f32) {}
+        fn set_param(&mut self, _: usize, value: f32) {
+            self.gain = value;
+        }
+        fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+            for s in left.iter_mut().chain(right.iter_mut()) {
+                *s *= self.gain;
+            }
+            left[0] = left[0] * 10.0 + self.label;
+        }
+        fn reset(&mut self) {}
+    }
+
+    fn order(chain: &mut EffectChain) -> f32 {
+        let (mut l, mut r) = ([0.0f32; 4], [0.0f32; 4]);
+        chain.process(&mut l, &mut r);
+        l[0]
+    }
+
+    #[test]
+    fn insert_remove_and_move_keep_the_order() {
+        let mut chain = EffectChain::new(48_000.0);
+        assert!(chain.is_empty());
+        chain.insert(0, gain(1.0)).ok().unwrap();
+        chain.insert(9, gain(3.0)).ok().unwrap(); // past the end: appended
+        chain.insert(1, gain(2.0)).ok().unwrap();
+        assert_eq!(chain.len(), 3);
+        // Each effect shifts the previous digits up: 1, then 2, then 3 -> 123.
+        assert_eq!(order(&mut chain), 123.0);
+        chain.move_effect(0, 2);
+        assert_eq!(order(&mut chain), 231.0);
+        chain.move_effect(2, 0);
+        assert_eq!(order(&mut chain), 123.0);
+        let removed = chain.remove(1);
+        assert!(removed.is_some());
+        assert_eq!(order(&mut chain), 13.0);
+        assert!(chain.remove(5).is_none());
+        let mut freed = 0;
+        chain.take_all(|_| freed += 1);
+        assert_eq!(freed, 2);
+        assert!(chain.is_empty());
+    }
+
+    #[test]
+    fn a_full_chain_hands_the_effect_back() {
+        let mut chain = EffectChain::new(48_000.0);
+        for i in 0..MAX_EFFECTS {
+            chain.insert(i, gain(0.0)).ok().unwrap();
+        }
+        assert!(chain.insert(0, gain(0.0)).is_err());
+    }
+
+    #[test]
+    fn bypass_crossfades_instead_of_jumping() {
+        let mut chain = EffectChain::new(48_000.0);
+        chain
+            .insert(
+                0,
+                Box::new(Gain {
+                    gain: 0.0,
+                    label: 0.0,
+                }),
+            )
+            .ok()
+            .unwrap();
+        let (mut l, mut r) = ([1.0f32; 64], [1.0f32; 64]);
+        chain.process(&mut l, &mut r);
+        assert_eq!(r[63], 0.0, "on: the effect silences");
+        chain.set_enabled(0, false);
+        let (mut l, mut r) = (vec![1.0f32; 4800], vec![1.0f32; 4800]);
+        chain.process(&mut l, &mut r);
+        let biggest_step = r
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(biggest_step < 0.01, "step {biggest_step}");
+        assert!((r[4799] - 1.0).abs() < 1e-5, "off: passes the sound by");
+        // Settled off: the effect isn't even run.
+        let (mut l, mut r) = ([1.0f32; 8], [1.0f32; 8]);
+        chain.process(&mut l, &mut r);
+        assert_eq!((l[0], r[7]), (1.0, 1.0));
+    }
+}

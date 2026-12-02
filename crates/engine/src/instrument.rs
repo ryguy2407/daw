@@ -37,6 +37,27 @@ pub struct ParamDef {
 }
 
 impl ParamDef {
+    /// Shorthand for writing parameter tables.
+    pub const fn new(
+        key: &'static str,
+        name: &'static str,
+        min: f32,
+        max: f32,
+        default: f32,
+        unit: Unit,
+        curve: Curve,
+    ) -> Self {
+        Self {
+            key,
+            name,
+            min,
+            max,
+            default,
+            unit,
+            curve,
+        }
+    }
+
     /// Map a value to 0.0..=1.0 knob position, following the curve.
     pub fn to_normalized(&self, value: f32) -> f32 {
         let v = value.clamp(self.min, self.max);
@@ -130,13 +151,23 @@ pub fn param_index(params: &[ParamDef], key: &str) -> Option<usize> {
 /// Returns any keys in the preset that the instrument doesn't have (likely typos).
 pub fn apply_preset(inst: &mut dyn Instrument, preset: &Preset) -> Vec<&'static str> {
     let params = inst.params();
+    preset_values(params, preset, |i, v| inst.set_param(i, v))
+}
+
+/// Every parameter's value with a preset applied (defaults for those it doesn't
+/// set), passed to `set(index, value)`. Returns the preset's unknown keys.
+pub fn preset_values(
+    params: &[ParamDef],
+    preset: &Preset,
+    mut set: impl FnMut(usize, f32),
+) -> Vec<&'static str> {
     for (i, p) in params.iter().enumerate() {
-        inst.set_param(i, p.default);
+        set(i, p.default);
     }
     let mut unknown = Vec::new();
     for &(key, value) in preset.values {
         match param_index(params, key) {
-            Some(i) => inst.set_param(i, value),
+            Some(i) => set(i, value),
             None => unknown.push(key),
         }
     }

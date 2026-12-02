@@ -50,6 +50,15 @@ impl Smoother {
         self.current
     }
 
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    /// Arrived at the target (nothing left to glide).
+    pub fn is_settled(&self) -> bool {
+        self.current == self.target
+    }
+
     #[inline]
     pub fn tick(&mut self) -> f32 {
         let next = self.current + (self.target - self.current) * self.coeff;

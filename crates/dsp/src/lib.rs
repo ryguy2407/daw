@@ -15,6 +15,7 @@ pub mod osc;
 pub mod pitch;
 pub mod resample;
 pub mod scale;
+pub mod shaper;
 pub mod smooth;
 pub mod svf;
 
@@ -31,8 +32,9 @@ pub use osc::SineOsc;
 pub use pitch::PitchDetector;
 pub use resample::StreamResampler;
 pub use scale::{Quantizer, Scale};
+pub use shaper::{Shape, Shaper};
 pub use smooth::Smoother;
-pub use svf::{Svf, SvfCoeffs};
+pub use svf::{Svf, SvfCoeffs, SvfOut};
 
 /// MIDI note number to frequency in Hz (A4 = note 69 = 440 Hz; 12 notes per octave).
 #[inline]

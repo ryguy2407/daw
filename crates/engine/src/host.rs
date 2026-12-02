@@ -12,6 +12,7 @@ use crossbeam_queue::ArrayQueue;
 
 use crate::audio_clip::FADE_SECONDS;
 use crate::clip::{Clip, ClipNote};
+use crate::effect::{Effect, EffectChain};
 use crate::input::InputSource;
 use crate::mixer::Strip;
 use crate::record::{AudioTake, RecordEvent, RecordState, Recorder};
@@ -76,6 +77,36 @@ pub enum Command {
     },
     /// Master volume as a linear gain.
     SetMasterVolume(f32),
+    /// Put an effect into a track's chain at `index` (past the end = at the end),
+    /// switched on. If the chain is full it comes back as garbage.
+    InsertEffect {
+        track: usize,
+        index: usize,
+        effect: Box<dyn Effect>,
+    },
+    /// Take an effect out of a track's chain (it comes back as garbage).
+    RemoveEffect {
+        track: usize,
+        index: usize,
+    },
+    /// Move an effect to another position in its track's chain.
+    MoveEffect {
+        track: usize,
+        from: usize,
+        to: usize,
+    },
+    SetEffectParam {
+        track: usize,
+        index: usize,
+        id: usize,
+        value: f32,
+    },
+    /// Switch an effect on, or off (bypassed).
+    SetEffectEnabled {
+        track: usize,
+        index: usize,
+        on: bool,
+    },
     /// Put a clip in a slot (None = empty it). The old one comes back as garbage.
     SetClip {
         track: usize,
@@ -140,6 +171,7 @@ pub enum Command {
 /// memory on the audio thread isn't allowed).
 pub enum Garbage {
     Instrument(Box<dyn Instrument>),
+    Effect(Box<dyn Effect>),
     Clip(Box<Clip>),
     Input(InputSource),
 }
@@ -224,6 +256,8 @@ struct Track {
     instrument: Option<Box<dyn Instrument>>,
     clips: [Option<Box<Clip>>; MAX_SCENES],
     player: ClipPlayer,
+    /// Effects the track's sound goes through, before its volume and pan.
+    effects: EffectChain,
     /// Volume, pan, mute, solo.
     strip: Strip,
     /// Pass the audio input through.
@@ -236,6 +270,7 @@ impl Track {
             instrument: None,
             clips: std::array::from_fn(|_| None),
             player: ClipPlayer::new(),
+            effects: EffectChain::new(sample_rate),
             strip: Strip::new(sample_rate),
             monitor: false,
         }
@@ -247,8 +282,10 @@ impl Track {
 pub struct Host {
     tracks: Vec<Track>,
     shared: Arc<HostShared>,
-    /// One track's output for one chunk.
+    /// One track's output for one chunk (mono, then the left side once it's stereo).
     scratch: Vec<f32>,
+    /// The right side of `scratch`.
+    scratch_r: Vec<f32>,
     /// One track's clip note events for one chunk.
     events: EventBuf,
     launch_quantize: Quantize,
@@ -293,6 +330,7 @@ impl Host {
             tracks: (0..MAX_TRACKS).map(|_| Track::new(sample_rate)).collect(),
             shared,
             scratch: vec![0.0; MAX_BLOCK],
+            scratch_r: vec![0.0; MAX_BLOCK],
             events: EventBuf::new(),
             launch_quantize: Quantize::Bars(1),
             recorder: None,
@@ -606,6 +644,34 @@ impl Host {
         self.update_strips();
     }
 
+    /// Put an effect into a track's chain (see [`Command::InsertEffect`]); hands it
+    /// back if there's no room. For setting up a fresh host; afterwards, send the command.
+    pub fn insert_effect(
+        &mut self,
+        track: usize,
+        index: usize,
+        effect: Box<dyn Effect>,
+    ) -> Result<(), Box<dyn Effect>> {
+        match self.tracks.get_mut(track) {
+            Some(t) => t.effects.insert(index, effect),
+            None => Err(effect),
+        }
+    }
+
+    /// Set an effect's parameter (setting up a fresh host).
+    pub fn set_effect_param(&mut self, track: usize, index: usize, id: usize, value: f32) {
+        if let Some(t) = self.tracks.get_mut(track) {
+            t.effects.set_param(index, id, value);
+        }
+    }
+
+    /// Switch an effect on or off straight away (setting up a fresh host).
+    pub fn set_effect_enabled(&mut self, track: usize, index: usize, on: bool) {
+        if let Some(t) = self.tracks.get_mut(track) {
+            t.effects.snap_enabled(index, on);
+        }
+    }
+
     pub fn set_master_volume(&mut self, gain: f32) {
         if gain.is_finite() {
             self.master.volume = gain.clamp(0.0, 4.0);
@@ -731,6 +797,7 @@ impl Host {
                         if let Some(inst) = t.instrument.as_mut() {
                             inst.reset();
                         }
+                        t.effects.reset();
                     }
                 }
                 Command::SetParam { track, id, value } => {
@@ -748,6 +815,44 @@ impl Host {
                 Command::SetTrackPan { track, pan } => self.set_track_pan(track, pan),
                 Command::SetTrackSolo { track, solo } => self.set_track_solo(track, solo),
                 Command::SetMasterVolume(gain) => self.set_master_volume(gain),
+                Command::InsertEffect {
+                    track,
+                    index,
+                    effect,
+                } => {
+                    if let Err(e) = self.insert_effect(track, index, effect) {
+                        self.throw_away(Garbage::Effect(e));
+                    }
+                }
+                Command::RemoveEffect { track, index } => {
+                    if let Some(e) = self
+                        .tracks
+                        .get_mut(track)
+                        .and_then(|t| t.effects.remove(index))
+                    {
+                        self.throw_away(Garbage::Effect(e));
+                    }
+                }
+                Command::MoveEffect { track, from, to } => {
+                    if let Some(t) = self.tracks.get_mut(track) {
+                        t.effects.move_effect(from, to);
+                    }
+                }
+                Command::SetEffectParam {
+                    track,
+                    index,
+                    id,
+                    value,
+                } => {
+                    if let Some(t) = self.tracks.get_mut(track) {
+                        t.effects.set_param(index, id, value);
+                    }
+                }
+                Command::SetEffectEnabled { track, index, on } => {
+                    if let Some(t) = self.tracks.get_mut(track) {
+                        t.effects.set_enabled(index, on);
+                    }
+                }
                 Command::SetClip { track, slot, clip } => {
                     if let Some(old) = self.set_clip(track, slot, clip) {
                         self.throw_away(Garbage::Clip(old));
@@ -804,6 +909,12 @@ impl Host {
                     t.player.stop_now(beat);
                     t.player.release_all(t.instrument.as_mut());
                     t.monitor = false;
+                    let garbage = &self.shared.garbage;
+                    t.effects.take_all(|e| {
+                        if let Err(e) = garbage.push(Garbage::Effect(e)) {
+                            std::mem::forget(e);
+                        }
+                    });
                     // Back to the mixer defaults (and its solo no longer counts).
                     t.strip = Strip::new(self.sample_rate);
                     self.update_strips();
@@ -934,8 +1045,13 @@ impl Host {
                     events.sort();
                 }
                 let monitor = track.monitor && !audio_in.is_empty();
-                if track.instrument.is_none() && track.player.is_idle() && !monitor {
-                    // Nothing to hear (an empty track, or a stopped audio track).
+                if track.instrument.is_none()
+                    && track.player.is_idle()
+                    && !monitor
+                    && track.effects.is_empty()
+                {
+                    // Nothing to hear (an empty track, or a stopped audio track). With
+                    // effects it carries on: a delay or reverb may still be ringing.
                     for &(_, ev) in events.as_slice() {
                         track.player.apply(ev, None);
                     }
@@ -989,11 +1105,17 @@ impl Host {
                         *b += x;
                     }
                 }
-                // Volume and pan: the mono track becomes a stereo pair.
+                // The mono track becomes a stereo pair, through the effects, then
+                // volume and pan.
+                let buf_r = &mut self.scratch_r[..frames];
+                buf_r.copy_from_slice(buf);
+                track.effects.process(buf, buf_r);
                 let (mut peak_l, mut peak_r) = (0.0f32, 0.0f32);
-                for ((&s, l), r) in buf.iter().zip(mix_l.iter_mut()).zip(mix_r.iter_mut()) {
+                let frames_lr = buf.iter().zip(buf_r.iter());
+                for ((l, r), (&s_l, &s_r)) in mix_l.iter_mut().zip(mix_r.iter_mut()).zip(frames_lr)
+                {
                     let (gl, gr) = track.strip.tick();
-                    let (sl, sr) = (s * gl, s * gr);
+                    let (sl, sr) = (s_l * gl, s_r * gr);
                     peak_l = peak_l.max(sl.abs());
                     peak_r = peak_r.max(sr.abs());
                     *l += sl;
@@ -1290,6 +1412,47 @@ mod tests {
     }
 
     #[test]
+    fn effects_change_their_own_track_before_volume_and_pan() {
+        use crate::effect::tests::Gain;
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        host.set_instrument(1, dummy());
+        note_on(&shared, 60);
+        shared.send(Command::SelectTrack(1));
+        note_on(&shared, 62);
+        // Track 1: doubled by one effect, then a second one (switched off).
+        let double = Box::new(Gain {
+            gain: 2.0,
+            label: 0.0,
+        });
+        host.insert_effect(1, 0, double).ok().unwrap();
+        host.insert_effect(1, 1, crate::effect::tests::gain(0.0))
+            .ok()
+            .unwrap();
+        host.set_effect_param(1, 1, 0, 0.0);
+        host.set_effect_enabled(1, 1, false);
+        let mut buf = [0.0f32; 2 * 64];
+        host.process(&mut buf, 2);
+        // 0.5 (track 0) + 0.5 * 2 (track 1).
+        assert!((buf[126] - 1.5).abs() < 1e-6 && (buf[127] - 1.5).abs() < 1e-6);
+
+        // Switch the silencing effect on: track 1 fades to nothing.
+        shared.send(Command::SetEffectEnabled {
+            track: 1,
+            index: 1,
+            on: true,
+        });
+        let mut buf = vec![0.0f32; 2 * 4800];
+        host.process(&mut buf, 2);
+        assert!((buf[2 * 4799] - 0.5).abs() < 1e-4, "{}", buf[2 * 4799]);
+        // Remove it again: back to doubled.
+        shared.send(Command::RemoveEffect { track: 1, index: 1 });
+        host.process(&mut buf, 2);
+        assert!((buf[2 * 4799] - 1.5).abs() < 1e-6);
+        assert!(matches!(shared.garbage.pop(), Some(Garbage::Effect(_))));
+    }
+
+    #[test]
     fn tracks_are_mixed_and_live_notes_go_to_the_selected_track() {
         let shared = HostShared::new();
         let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
@@ -1492,22 +1655,25 @@ mod tests {
         let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
         host.set_clip(0, 0, one_note_clip(0.0, 4.0));
         host.set_clip(0, 5, one_note_clip(0.0, 4.0));
+        host.insert_effect(0, 0, crate::effect::tests::gain(0.0))
+            .ok()
+            .unwrap();
         shared.send(Command::LaunchClip { track: 0, slot: 0 });
         host.process(&mut [0.0; 64], 1);
         shared.send(Command::ClearTrack(0));
         let mut buf = [0.0; 64];
         host.process(&mut buf, 1);
         assert!(buf.iter().all(|&s| s == 0.0));
-        let mut clips = 0;
-        let mut instruments = 0;
+        let (mut clips, mut instruments, mut effects) = (0, 0, 0);
         while let Some(g) = shared.garbage.pop() {
             match g {
                 Garbage::Clip(_) => clips += 1,
                 Garbage::Instrument(_) => instruments += 1,
+                Garbage::Effect(_) => effects += 1,
                 Garbage::Input(_) => {}
             }
         }
-        assert_eq!((clips, instruments), (2, 1));
+        assert_eq!((clips, instruments, effects), (2, 1, 1));
     }
 
     /// Run the host for `beats` beats at 120 BPM (24 000 samples a beat) in 480-sample

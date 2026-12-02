@@ -4,6 +4,7 @@
 
 pub mod audio_clip;
 pub mod clip;
+pub mod effect;
 pub mod host;
 pub mod input;
 pub mod instrument;
@@ -18,9 +19,12 @@ pub mod wav;
 
 pub use audio_clip::{AudioClip, AudioData};
 pub use clip::{Clip, ClipNote, MidiClip};
+pub use effect::{Effect, EffectChain, MAX_EFFECTS, apply_effect_preset};
 pub use host::{Command, Garbage, Host, HostShared, MAX_TRACKS};
 pub use input::InputSource;
-pub use instrument::{Curve, Instrument, ParamDef, Preset, Unit, apply_preset, param_index};
+pub use instrument::{
+    Curve, Instrument, ParamDef, Preset, Unit, apply_preset, param_index, preset_values,
+};
 pub use params::{AtomicF32, AtomicF64};
 pub use preset_file::PresetFile;
 pub use record::{RecordEvent, RecordState};

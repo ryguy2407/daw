@@ -39,6 +39,27 @@ impl Svf {
         band * k
     }
 
+    /// High-pass: the opposite of low-pass. Removes frequencies below `cutoff`
+    /// (thinning out a sound, taking the boom out of it) and keeps those above.
+    #[inline]
+    pub fn highpass(&mut self, input: f32, cutoff: f32, resonance: f32, sample_rate: f32) -> f32 {
+        let (low, band, k) = self.step(input, cutoff, resonance, sample_rate);
+        input - k * band - low
+    }
+
+    /// Process one sample with precomputed coefficients, returning all three outputs.
+    /// (A state variable filter computes them all at once: the input splits into
+    /// low + band + high parts, so high-pass is what's left after the other two.)
+    #[inline]
+    pub fn tick_all(&mut self, input: f32, c: &SvfCoeffs) -> SvfOut {
+        let (low, band) = self.tick(input, c);
+        SvfOut {
+            low,
+            band: band * c.k,
+            high: input - c.k * band - low,
+        }
+    }
+
     /// One filter step; returns (low-pass, band-pass, damping k).
     #[inline]
     fn step(
@@ -48,7 +69,7 @@ impl Svf {
         resonance: f32,
         sample_rate: f32,
     ) -> (f32, f32, f32) {
-        let k = 2.0 - 1.95 * resonance.clamp(0.0, 1.0); // damping; lower = more resonance
+        let k = SvfCoeffs::k_for_resonance(resonance); // damping; lower = more resonance
         let c = SvfCoeffs::new(cutoff, k, sample_rate);
         let (low, band) = self.tick(input, &c);
         (low, band, k)
@@ -76,6 +97,15 @@ fn flush(x: f32) -> f32 {
     if x.abs() < 1e-15 { 0.0 } else { x }
 }
 
+/// The three outputs of one [`Svf::tick_all`] step. `band` is scaled to 0 dB at its
+/// centre, like [`Svf::bandpass`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvfOut {
+    pub low: f32,
+    pub band: f32,
+    pub high: f32,
+}
+
 /// Precomputed [`Svf`] coefficients for a fixed frequency and damping.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SvfCoeffs {
@@ -99,6 +129,12 @@ impl SvfCoeffs {
             a3: g * a2,
             k,
         }
+    }
+
+    /// Damping for a resonance of 0.0 (none) ..= 1.0 (near self-oscillation), the
+    /// same scale as [`Svf::lowpass`]'s.
+    pub fn k_for_resonance(resonance: f32) -> f32 {
+        2.0 - 1.95 * resonance.clamp(0.0, 1.0)
     }
 
     /// Damping for a band-pass `octaves` wide (between its -3 dB points).
@@ -164,6 +200,31 @@ mod tests {
         // Two octaves above cutoff, 12 dB/oct => roughly -24 dB.
         let g = gain_db(4000.0, 1000.0);
         assert!((-28.0..-20.0).contains(&g), "got {g} dB");
+    }
+
+    #[test]
+    fn highpass_cuts_low_and_passes_high() {
+        let sr = 48_000.0;
+        let gain = |freq: f32| {
+            let (mut osc, mut f, mut peak) = (SineOsc::new(sr), Svf::new(), 0.0f32);
+            for i in 0..48_000 {
+                let y = f.highpass(osc.tick(freq), 1000.0, 0.0, sr);
+                if i > 24_000 {
+                    peak = peak.max(y.abs());
+                }
+            }
+            20.0 * peak.log10()
+        };
+        assert!(gain(8000.0).abs() < 1.0, "passband {}", gain(8000.0));
+        let g = gain(250.0);
+        assert!((-28.0..-20.0).contains(&g), "got {g} dB");
+        // tick_all's three outputs add back up to the input (with k = 1).
+        let c = SvfCoeffs::new(500.0, 1.0, sr);
+        let mut f = Svf::new();
+        for x in [1.0, -0.3, 0.7, 0.0] {
+            let o = f.tick_all(x, &c);
+            assert!((o.low + o.band + o.high - x).abs() < 1e-6);
+        }
     }
 
     #[test]
