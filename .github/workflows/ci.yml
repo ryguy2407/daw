@@ -69,6 +69,12 @@ jobs:
         run: cargo run -p render-cli -- session --metronome --out renders/session-${{ runner.os }}.wav
       - name: Record the test voice into an audio clip, loop it and check it
         run: cargo run -p render-cli -- audio-loop --input renders/voice.wav --out renders/audio-loop-${{ runner.os }}.wav
+      - name: Render every filter preset and check them
+        run: cargo run -p render-cli -- effect filter --preset all --out renders/fx-filter-${{ runner.os }}
+      - name: Render every distortion preset and check them
+        run: cargo run -p render-cli -- effect distortion --preset all --out renders/fx-distortion-${{ runner.os }}
+      - name: Render every bitcrush preset and check them
+        run: cargo run -p render-cli -- effect bitcrush --preset all --out renders/fx-bitcrush-${{ runner.os }}
 
       - uses: actions/upload-artifact@v7
         with:

@@ -7,12 +7,14 @@
 //!     cargo run -p render-cli -- test-voice --out voice.wav     (also writes voice.mid)
 //!     cargo run -p render-cli -- instrument vocoder --input voice.wav --midi voice.mid --out robot.wav
 //!     cargo run -p render-cli -- audio-loop --input voice.wav --out loop.wav
+//!     cargo run -p render-cli -- effect filter --preset Wobble --out wobble.wav
 //!     cargo run -p render-cli -- list
 //!     cargo run -p render-cli -- check some.wav
 
 mod analysis;
 mod audio_loop;
 mod clicks;
+mod effect;
 mod pattern;
 mod session;
 mod song;
@@ -90,6 +92,32 @@ enum Command {
         #[arg(long)]
         tempo: Option<f64>,
         /// Silence after the last note, for the release to finish.
+        #[arg(long, default_value_t = 2.5)]
+        tail: f64,
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Output WAV file (or directory, with --preset all).
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// Play the demo pattern (subtractive synth), a MIDI file or an input WAV through
+    /// an effect. Also writes the sound without the effect (`<out>-dry.wav`).
+    Effect {
+        /// Effect id (see `render list`).
+        id: String,
+        /// Preset name, or "all" to render every preset into the --out directory.
+        #[arg(long, short)]
+        preset: Option<String>,
+        /// Play this MIDI file instead of the demo pattern.
+        #[arg(long, short)]
+        midi: Option<PathBuf>,
+        /// Put this WAV through the effect instead of the synth.
+        #[arg(long, short)]
+        input: Option<PathBuf>,
+        /// Shift the notes up or down in semitones.
+        #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
+        transpose: i32,
+        /// Silence after the end, for the sound (and effect) to ring out.
         #[arg(long, default_value_t = 2.5)]
         tail: f64,
         #[arg(long, default_value_t = 48_000)]
@@ -203,6 +231,28 @@ fn main() -> ExitCode {
                 sample_rate,
             };
             render_instrument(&id, preset.as_deref(), &opts, &out)
+        }),
+        Command::Effect {
+            id,
+            preset,
+            midi,
+            input,
+            transpose,
+            tail,
+            sample_rate,
+            out,
+        } => load_song(midi.as_deref(), transpose, None).and_then(|song| {
+            let input = match input {
+                Some(path) => load_input(&path, sample_rate)?,
+                None => Vec::new(),
+            };
+            let src = effect::Source {
+                song: &song,
+                input: &input,
+                tail,
+                sample_rate,
+            };
+            effect::render(&id, preset.as_deref(), &src, &out)
         }),
         Command::DemoMidi {
             tempo,
@@ -642,26 +692,35 @@ fn list() {
             },
             info.description
         );
-        println!("  Parameters:");
-        for p in inst.params() {
-            let unit = match p.unit {
-                Unit::Choice(labels) => labels.join("/"),
-                Unit::Hz => "Hz".into(),
-                Unit::Ms => "ms".into(),
-                Unit::Db => "dB".into(),
-                Unit::Percent => "0-1".into(),
-                Unit::Cents => "cents".into(),
-                Unit::None => String::new(),
-            };
-            println!(
-                "    {:<12} {:<13} {} .. {} (default {}) {unit}",
-                p.key, p.name, p.min, p.max, p.default
-            );
-        }
-        println!("  Presets:");
-        for p in info.presets {
-            println!("    {}", p.name);
-        }
+        print_params(inst.params(), info.presets);
+    }
+    println!("\nEffects:");
+    for info in effects::EFFECTS {
+        println!("{}  ({})\n  {}", info.id, info.name, info.description);
+        print_params((info.create)(48_000.0).params(), info.presets);
+    }
+}
+
+fn print_params(params: &[engine::ParamDef], presets: &[engine::Preset]) {
+    println!("  Parameters:");
+    for p in params {
+        let unit = match p.unit {
+            Unit::Choice(labels) => labels.join("/"),
+            Unit::Hz => "Hz".into(),
+            Unit::Ms => "ms".into(),
+            Unit::Db => "dB".into(),
+            Unit::Percent => "0-1".into(),
+            Unit::Cents => "cents".into(),
+            Unit::None => String::new(),
+        };
+        println!(
+            "    {:<12} {:<13} {} .. {} (default {}) {unit}",
+            p.key, p.name, p.min, p.max, p.default
+        );
+    }
+    println!("  Presets:");
+    for p in presets {
+        println!("    {}", p.name);
     }
 }
 

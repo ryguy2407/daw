@@ -275,6 +275,7 @@ dependencies = [
  "cpal",
  "directories",
  "dsp",
+ "effects",
  "eframe",
  "engine",
  "instruments",
@@ -1051,6 +1052,10 @@ dependencies = [
 [[package]]
 name = "effects"
 version = "0.1.0"
+dependencies = [
+ "dsp",
+ "engine",
+]
 
 [[package]]
 name = "eframe"
@@ -3150,6 +3155,7 @@ dependencies = [
  "assert_no_alloc",
  "clap",
  "dsp",
+ "effects",
  "engine",
  "hound",
  "instruments",

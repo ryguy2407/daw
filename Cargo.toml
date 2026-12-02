@@ -13,6 +13,7 @@ publish = false
 dsp = { path = "crates/dsp" }
 engine = { path = "crates/engine" }
 instruments = { path = "crates/instruments" }
+effects = { path = "crates/effects" }
 cpal = "0.18"
 eframe = "0.37"
 assert_no_alloc = "1.1"
