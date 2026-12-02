@@ -69,6 +69,9 @@ Arrangement plan: (1) engine lanes + PlayFrom + Back to Arrangement, project sav
 start marker, lanes, move/trim/loop/duplicate/delete clips, right-click insert, "Add scene at the end",
 Export → Arrangement, undo ✅ (3) next: edit timeline clips in the piano roll, loop region, record a
 session performance into the arrangement.
+Decided (2026-12, user): a launched session clip takes only its own track off the timeline (Ableton's
+way); other tracks keep playing the arrangement. Tab is taken in `raw_input_hook` (before egui's focus
+navigation) to switch views.
 Engine `arrangement.rs`: `Placement{start, length, offset, clip}` (clip loops to fill `length`;
 `clip_pos`), `Lane` (sorted placements; `events` = notes starting inside a placement, offs cut at its
 end, notes already under way skipped; `render_audio` with 2 ms edge fades). Host `Track{lane, follow,
