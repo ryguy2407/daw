@@ -6,6 +6,7 @@ mod keys;
 mod knob;
 mod meter;
 mod midi;
+mod piano_roll;
 mod platform;
 mod presets;
 mod returns;

@@ -104,8 +104,9 @@ beat 1). The lights show the current beat.
 
 The grid has a column per track and a row per **scene**:
 
-- Click an empty slot, then **Add example** (Bass, Chords, Arpeggio, Melody; they fit together)
-  or **Load** a `.mid` / `.wav` file (or drop a `.mid` file on the window) to put a clip there.
+- Click an empty slot, then **New MIDI clip** (an empty bar to draw in), **Add example** (Bass,
+  Chords, Arpeggio, Melody; they fit together) or **Load** a `.mid` / `.wav` file (or drop a
+  `.mid` file on the window) to put a clip there.
 - Click a clip to launch it. It starts on the next bar (change this with **Launch:** in the top bar)
   and loops. Green = playing, flashing = about to start.
 - **■** under a track stops it; a scene's **▶** launches that whole row; **■ All** stops everything.
@@ -137,6 +138,20 @@ right-hand buttons launch scenes, and the stop buttons (APC: under the grid; Lau
 stop a track. On the APC the faders set track volume. Pads light up like the grid on screen:
 blue/yellow = MIDI clip, orange = audio clip, green = playing, flashing = waiting for the bar, red
 = recording.
+
+### Editing MIDI clips (the piano roll)
+
+Select a MIDI clip and its notes appear under the grid:
+
+- **Click** an empty spot to add a note one grid step long (keep holding and drag right to make
+  it longer). New notes copy the velocity of the last note you touched.
+- **Drag** a note to move it (sideways in time, up and down in pitch); **drag its right end**
+  to make it longer or shorter.
+- **Double-click** or **right-click** a note, or select it and press **Delete**, to remove it.
+- Notes snap to the **Grid** (1/4 … 1/32); hold **Alt** to place them freely.
+- You hear each note as you place or move it (on the clip's track).
+- Mouse wheel scrolls up and down, **Shift**+wheel sideways, **Ctrl**+wheel zooms in on time.
+- **Length** sets the loop length in bars.
 
 ## Tracks
 

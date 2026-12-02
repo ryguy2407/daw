@@ -59,6 +59,8 @@ pub struct DawApp {
     returns: Vec<ReturnUi>,
     /// The return being edited below the grid (instead of the current track).
     editing_return: Option<usize>,
+    /// The clip editor for MIDI clips.
+    roll: crate::piano_roll::PianoRoll,
     /// Master volume (dB) and meter levels.
     master_db: f32,
     master_meter: Meter,
@@ -135,6 +137,7 @@ impl DawApp {
             tracks: vec![TrackUi::new(0, &INSTRUMENTS[0])],
             returns: ReturnUi::defaults(),
             editing_return: None,
+            roll: Default::default(),
             master_db: 0.0,
             master_meter: Meter::default(),
             current: 0,

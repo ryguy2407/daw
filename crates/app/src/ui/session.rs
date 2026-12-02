@@ -638,6 +638,15 @@ impl DawApp {
             match self.tracks[i].clips[scene].clone() {
                 None => {
                     ui.weak("Empty.");
+                    if ui
+                        .button("New MIDI clip")
+                        .on_hover_text("An empty one-bar clip to draw notes into")
+                        .clicked()
+                    {
+                        let bar = self.transport.beats_per_bar().max(1) as f64;
+                        let clip = MidiClip::new("Clip", bar, Vec::new());
+                        self.tracks[i].set_clip(scene, Some(clip.into()), &self.shared);
+                    }
                     ui.menu_button("Add example ▾", |ui| {
                         for clip in engine::clip::examples() {
                             if ui.button(&clip.name).clicked() {
@@ -683,6 +692,19 @@ impl DawApp {
                 }
                 Some(Clip::Midi(clip)) => {
                     ui.label(format!("“{}”, {} notes", clip.name, clip.notes().len()));
+                    let grid_name = GRID
+                        .iter()
+                        .find(|(g, _)| *g == self.roll.grid)
+                        .map_or("?", |(_, name)| name);
+                    egui::ComboBox::from_id_salt("roll grid")
+                        .selected_text(format!("Grid {grid_name}"))
+                        .show_ui(ui, |ui| {
+                            for (grid, name) in GRID {
+                                ui.selectable_value(&mut self.roll.grid, grid, name);
+                            }
+                        })
+                        .response
+                        .on_hover_text("Notes snap to this (hold Alt to place them freely)");
                     ui.menu_button("Quantize ▾", |ui| {
                         ui.weak("Snap note starts to:");
                         for (grid, name) in GRID {
@@ -706,7 +728,28 @@ impl DawApp {
                 (state.playing == Some(scene)).then(|| self.shared.clip_positions[slot].get());
             let per_bar = self.transport.beats_per_bar();
             match clip {
-                Clip::Midi(c) => note_preview(ui, c, per_bar, playhead),
+                Clip::Midi(c) if c.is_open() => note_preview(ui, c, per_bar, playhead),
+                Clip::Midi(c) => {
+                    let out = self.roll.show(ui, (slot, scene), c, per_bar, playhead);
+                    for (note, on) in out.audition {
+                        self.shared.send(if on {
+                            Command::NoteOn {
+                                note,
+                                velocity: 0.8,
+                            }
+                        } else {
+                            Command::NoteOff { note }
+                        });
+                    }
+                    if let Some(edited) = out.commit {
+                        self.tracks[i].set_clip(scene, Some(edited.into()), &self.shared);
+                    }
+                    ui.weak(
+                        "Click to add a note (drag to make it longer) · drag to move · drag the \
+                         end to resize · double-click or right-click to delete · Alt: no snap · \
+                         wheel scrolls, Shift+wheel sideways, Ctrl+wheel zooms",
+                    );
+                }
                 Clip::Audio(c) => wave_preview(ui, c, per_bar, playhead),
             }
         }

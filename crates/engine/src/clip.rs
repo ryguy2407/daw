@@ -8,7 +8,7 @@ use midly::{MidiMessage, Smf, Timing, TrackEventKind};
 use crate::audio_clip::AudioClip;
 
 /// Shortest note kept, in beats (shorter ones are lengthened to this).
-const MIN_NOTE: f64 = 1.0 / 64.0;
+pub const MIN_NOTE: f64 = 1.0 / 64.0;
 /// Room for this many notes is reserved before recording, so the audio thread can add
 /// notes without allocating.
 pub const RECORD_CAPACITY: usize = 4096;
@@ -117,6 +117,12 @@ impl MidiClip {
     /// Add a note (may allocate: for the UI's copy of a clip, not the audio thread).
     pub fn add_note(&mut self, note: ClipNote) {
         self.notes.push(note);
+    }
+
+    /// The notes, for editing (the piano roll). They may end up unsorted or outside
+    /// the loop: call [`tidy`](Self::tidy) before playing the clip.
+    pub fn notes_mut(&mut self) -> &mut Vec<ClipNote> {
+        &mut self.notes
     }
 
     /// Still being recorded with no length decided yet?

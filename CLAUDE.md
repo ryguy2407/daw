@@ -63,7 +63,10 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 7 done: projects; next: Clip View editor)
+### Current state (Clip View editor in progress)
+Clip View plan: (1) piano roll: add/move/resize/delete notes, grid snap, audition, scroll/zoom ✅ (2) velocity
+lane, multi-select (box, Shift-click), undo/redo (Ctrl+Z / Ctrl+Shift+Z), rename clips (3) audio clip settings:
+gain, original tempo, loop length.
 Agreed order (2026-12): milestone 7 (projects: save/load, export), then a **Clip View** editor (piano roll:
 draw/move/resize/delete notes, velocity, loop length; audio clip settings), then the Arrangement View.
 Milestone 7 plan: (1) save/load sets ✅ (2) export a scene to WAV (app) + `render project` (CLI) ✅
@@ -242,7 +245,13 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   autosave every 120 s if changed, on a thread (`autosave_job`, joined before clearing), never while a recovery
   offer is open; `mark_clean` (save/open/new) clears the autosave; clean quit clears it; startup
   `find_autosave` → recovery row (Recover = load, path = origin, dirty; Discard = clear)),
-  `screenshot.rs`
+  `piano_roll.rs` (`PianoRoll` in `DawApp.roll`: view (start/beats, top note, 12 px rows, 38 px keyboard),
+  pure helpers `hit` (body/end, end zone ≤ half the note), `snap_delta`, `resized`, `moved` (unit-tested); press =
+  grab (Move/Resize) or create (floor-snapped, grid long, then Resize drag); edits a `working` clone, `tidy` +
+  `Output::commit` on release (→ `set_clip`); double/right-click or Delete removes (not the note the first click
+  of a double-click made); `Output::audition` → live NoteOn/Off on the selected track; wheel/Shift/Ctrl
+  scroll/zoom, consumed so the page doesn't scroll; Alt = no snap; selection by value), clip panel: Grid combo,
+  New MIDI clip (1 bar, empty), `MidiClip::notes_mut`, `clip::MIN_NOTE` public, `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
