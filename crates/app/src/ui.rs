@@ -10,6 +10,7 @@ use instruments::INSTRUMENTS;
 use crate::audio::{self, AudioDevice, AudioOutput};
 use crate::controller::{Controller, Model};
 use crate::input::InputPanel;
+use crate::returns::ReturnUi;
 use crate::screenshot::Screenshot;
 use crate::track::{self, TrackUi};
 
@@ -51,6 +52,10 @@ pub struct DawApp {
 
     /// The tracks, left to right. Each knows its engine slot.
     tracks: Vec<TrackUi>,
+    /// Return tracks A and B.
+    returns: Vec<ReturnUi>,
+    /// The return being edited below the grid (instead of the current track).
+    editing_return: Option<usize>,
     /// Master volume (dB) and meter levels.
     master_db: f32,
     master_level: [f32; 2],
@@ -94,6 +99,8 @@ impl DawApp {
             input: InputPanel::new(),
             transport: TransportPanel::new(),
             tracks: vec![TrackUi::new(0, &INSTRUMENTS[0])],
+            returns: ReturnUi::defaults(),
+            editing_return: None,
             master_db: 0.0,
             master_level: [0.0; 2],
             current: 0,
@@ -137,12 +144,16 @@ impl DawApp {
         self.settle_open_recordings();
         let shared = self.shared.clone();
         let (tracks, current) = (&self.tracks, self.tracks[self.current].slot);
+        let returns = &self.returns;
         let master_gain = track::db_to_gain(self.master_db);
         let result = AudioOutput::start(&dev.device, |sr| {
             // A fresh engine: put every track back on it before it starts.
             let mut host = Host::new(None, shared, sr);
             for t in tracks {
                 t.set_up(&mut host, sr);
+            }
+            for r in returns {
+                r.set_up(&mut host, sr);
             }
             host.select_track(current);
             host.set_master_volume(master_gain);
@@ -403,7 +414,10 @@ impl eframe::App for DawApp {
                 self.clip_panel(ui);
                 ui.separator();
                 let sample_rate = self.sample_rate();
-                self.tracks[self.current].editor_ui(ui, &self.shared, sample_rate);
+                match self.editing_return {
+                    Some(k) => self.returns[k].editor_ui(ui, &self.shared, sample_rate),
+                    None => self.tracks[self.current].editor_ui(ui, &self.shared, sample_rate),
+                }
                 ui.separator();
                 ui.weak(format!(
                     "Play: A–L white keys, W E T Y U O black keys · Z/X octave (A = {}) · \

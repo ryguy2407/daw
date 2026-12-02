@@ -5,7 +5,7 @@
 //! changed by sending commands (tagged with the track's engine `slot`).
 
 use eframe::egui;
-use engine::{AtomicF32, Clip, Command, Host, HostShared};
+use engine::{AtomicF32, Clip, Command, Host, HostShared, MAX_RETURNS};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::fx::EffectUi;
@@ -56,6 +56,8 @@ pub struct TrackUi {
     pub level: [f32; 2],
     /// The effect chain, in order.
     pub effects: Vec<EffectUi>,
+    /// Send level (dB) to each return; [`MIN_DB`] = off.
+    pub sends_db: [f32; MAX_RETURNS],
 }
 
 impl TrackUi {
@@ -78,6 +80,7 @@ impl TrackUi {
             solo: false,
             level: [0.0; 2],
             effects: Vec::new(),
+            sends_db: [MIN_DB; MAX_RETURNS],
         };
         t.reset_values();
         t.refresh_user_presets();
@@ -105,6 +108,9 @@ impl TrackUi {
         host.set_track_pan(self.slot, self.pan);
         host.set_track_mute(self.slot, self.muted);
         host.set_track_solo(self.slot, self.solo);
+        for (send, &db) in self.sends_db.iter().enumerate() {
+            host.set_send(self.slot, send, db_to_gain(db));
+        }
         for (i, fx) in self.effects.iter().enumerate() {
             // (Can't fail: the UI never holds more than the engine has room for.)
             let _ = host.insert_effect(self.slot, i, fx.build(sample_rate));
@@ -539,6 +545,38 @@ pub fn volume_box(ui: &mut egui::Ui, db: &mut f32) -> bool {
     );
     if r.double_clicked() {
         *db = 0.0;
+    }
+    r.changed() || r.double_clicked()
+}
+
+/// A send level box: "A -inf" .. "A 0.0", drag to change, double-click for off.
+pub fn send_box(ui: &mut egui::Ui, letter: char, db: &mut f32) -> bool {
+    let r = ui
+        .add(
+            egui::DragValue::new(db)
+                .range(MIN_DB..=0.0)
+                .speed(0.3)
+                .max_decimals(1)
+                .custom_formatter(move |db, _| {
+                    if db <= MIN_DB as f64 {
+                        format!("{letter} off")
+                    } else {
+                        format!("{letter} {db:.0}")
+                    }
+                })
+                .custom_parser(|t| {
+                    let t = t
+                        .trim()
+                        .trim_start_matches(|c: char| c.is_alphabetic())
+                        .trim();
+                    t.trim_end_matches("dB").trim().parse().ok()
+                }),
+        )
+        .on_hover_text(format!(
+            "Send to return {letter} (dB; drag up from off; double-click for off)"
+        ));
+    if r.double_clicked() {
+        *db = MIN_DB;
     }
     r.changed() || r.double_clicked()
 }

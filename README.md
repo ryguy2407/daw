@@ -143,7 +143,15 @@ Each track column has its own instrument. Click a track's name to select it: the
 keyboard and MIDI keyboard play the selected track, and its instrument and knobs show below.
 Under each track: a stereo level meter, the volume in dB and the pan (**50L** … **C** … **50R**;
 drag them, double-click to reset), **Mute**, and **Solo** (only soloed tracks are heard;
-Ctrl-click solos just that one). **Master** under the scenes sets the overall volume. **✕**
+Ctrl-click solos just that one), and the sends **A** and **B** (how much goes to each return
+track; drag up from "off", double-click for off). **Master** under the scenes sets the overall
+volume.
+
+**Return tracks** (the columns after the tracks): shared effects, such as one reverb for the
+whole band. **A** starts with a hall reverb and **B** with a dotted-eighth delay, both fully
+wet. Sends are taken after the track's volume and pan, so muting a track also mutes what it
+sends; soloing a track keeps the returns playing. Click a return's name to edit its effects;
+it has its own volume, pan and mute. **✕**
 removes a track, and **+ Track** adds one (up to 16). **Panic** silences every track.
 
 ## Effects
@@ -151,7 +159,8 @@ removes a track, and **+ Track** adds one (up to 16). **Panic** silences every t
 Under the selected track's instrument, **+ Effect** adds an effect to the end of its chain. The
 sound goes through the effects top to bottom, then the track's volume and pan. Each effect has
 **On/Off** (bypass), a preset menu, its knobs, **▲ ▼** to change the order and **✕** to remove it.
-Up to 8 per track; audio tracks have them too.
+Up to 8 per track; audio tracks and return tracks have them too (on a return, effects are set
+fully wet).
 
 - **Filter:** low-, high- or band-pass, 12 or 24 dB slope, resonance, and an LFO that sweeps
   the cutoff, at a rate in Hz or in time with the song (**LFO Sync**: 1/16 … 4 bars); Spread

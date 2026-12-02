@@ -12,6 +12,7 @@ use engine::audio_clip::FREE_RECORD_SECONDS;
 use engine::{AudioClip, Clip, ClipState, Command, MAX_TRACKS, MidiClip, RecordEvent, RecordState};
 
 use super::DawApp;
+use crate::returns;
 use crate::track::{self, SCENES};
 
 /// Sizes, kept the same in every column so the rows line up.
@@ -26,6 +27,8 @@ const CLIP: Color32 = Color32::from_rgb(70, 95, 140);
 const AUDIO_CLIP: Color32 = Color32::from_rgb(150, 100, 50);
 const RECORDING: Color32 = Color32::from_rgb(200, 50, 50);
 const RECORDING_DIM: Color32 = Color32::from_rgb(110, 35, 35);
+/// Return track columns, a little different from tracks.
+const RETURN_BG: Color32 = Color32::from_rgb(38, 36, 48);
 
 /// Quantize choices in the clip panel: (grid in beats, label).
 const GRID: [(f64, &str); 4] = [(1.0, "1/4"), (0.5, "1/8"), (0.25, "1/16"), (0.125, "1/32")];
@@ -107,6 +110,7 @@ impl DawApp {
         let mut clicked_cell = None;
         let mut stop_track = None;
         let mut solo_clicked = None;
+        let mut select_return = None;
         let can_remove = self.tracks.len() > 1;
         let rec = RecordState::unpack(self.shared.record_state.load(Ordering::Relaxed));
         let per_bar = self.transport.beats_per_bar();
@@ -215,6 +219,72 @@ impl DawApp {
                                     solo_clicked = Some((i, ui.input(|i| i.modifiers.command)));
                                 }
                             });
+                            ui.horizontal(|ui| {
+                                for (k, db) in t.sends_db.iter_mut().enumerate() {
+                                    if track::send_box(ui, returns::letter(k), db) {
+                                        self.shared.send(Command::SetSend {
+                                            track: t.slot,
+                                            send: k,
+                                            gain: track::db_to_gain(*db),
+                                        });
+                                    }
+                                }
+                            });
+                        });
+                    });
+                }
+
+                // Return tracks: no clips, just their mixer controls (lined up with the
+                // tracks'); click the name to edit their effects.
+                for (k, r) in self.returns.iter_mut().enumerate() {
+                    r.read_meter(&self.shared);
+                    let selected = self.editing_return == Some(k);
+                    let frame = egui::Frame::group(ui.style()).fill(if selected {
+                        ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+                    } else {
+                        RETURN_BG
+                    });
+                    frame.show(ui, |ui| {
+                        ui.set_width(TRACK_WIDTH);
+                        ui.vertical(|ui| {
+                            let name = egui::Button::selectable(selected, r.name()).truncate();
+                            if ui
+                                .add_sized([TRACK_WIDTH, HEADER_H], name)
+                                .on_hover_text("Return track: click to edit its effects")
+                                .clicked()
+                            {
+                                select_return = Some(k);
+                            }
+                            // Where the clip slots and stop button are on a track.
+                            let row = CELL_H + ui.spacing().item_spacing.y;
+                            ui.add_space((SCENES + 1) as f32 * row);
+                            ui.add_space(4.0);
+                            track::meter(ui, r.level, TRACK_WIDTH);
+                            let ch = r.channel();
+                            ui.horizontal(|ui| {
+                                if track::volume_box(ui, &mut r.volume_db) {
+                                    self.shared.send(Command::SetTrackVolume {
+                                        track: ch,
+                                        gain: r.gain(),
+                                    });
+                                }
+                                if track::pan_box(ui, &mut r.pan) {
+                                    self.shared.send(Command::SetTrackPan {
+                                        track: ch,
+                                        pan: r.pan,
+                                    });
+                                }
+                            });
+                            if ui
+                                .toggle_value(&mut r.muted, "Mute")
+                                .on_hover_text("Silence this return")
+                                .changed()
+                            {
+                                self.shared.send(Command::SetTrackMute {
+                                    track: ch,
+                                    muted: r.muted,
+                                });
+                            }
                         });
                     });
                 }
@@ -255,6 +325,11 @@ impl DawApp {
             });
         });
 
+        if select_return.is_some() {
+            self.editing_return = select_return;
+        } else if select_track.is_some() || clicked_cell.is_some() {
+            self.editing_return = None;
+        }
         if let Some((i, exclusive)) = solo_clicked {
             self.solo_track(i, exclusive);
         }

@@ -66,7 +66,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (milestone 6 in progress: mixer and effects)
 Milestone 5 (Session View) is done; grid controllers are untested on hardware so far.
 Milestone 6 plan: (1) stereo mixer: pan, solo, master ✅ (2) `Effect` trait + per-track effect chain +
-filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync for delay and filter LFO ✅ (4) sends/returns (2 return tracks)
+filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync for delay and filter LFO ✅ (4) sends/returns (2 return tracks) ✅
 (5) mixer polish: peak hold, clip lights.
 
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
@@ -103,7 +103,12 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   (volume, pan (equal-power `pan_gains`, centre = unity, hard side +3 dB), mute, solo → two smoothed gains;
   any solo silences unsoloed tracks; `ClearTrack` resets it) + master `Strip`; `SetTrackPan/SetTrackSolo/
   SetMasterVolume`; `track_peaks[t] = [L, R]`, `master_peaks`; output L/R to channels 0/1 (others silent),
-  mono device gets (L+R)/2; metronome goes into both sides before the master; optional `InputSource` set by `Command::SetInput`:
+  mono device gets (L+R)/2; metronome goes into both sides before the master; **returns**: `MAX_RETURNS` (2)
+  `Return{effects, strip, bus}`; mixer channels = tracks then returns (`MAX_CHANNELS`, `return_channel(i)`) so
+  `SetTrackVolume/Pan/Mute` + effect commands + `track_peaks` take either (`strip_mut`/`chain_mut`); solo is
+  tracks only and never silences returns; `SetSend{track, send, gain}` → per-track `sends` smoothers, post-fader
+  (taken after `apply_strip`), skipped while settled at 0; per chunk: tracks → buses, then each return's chain →
+  strip → mix; Panic/tempo reach return chains; optional `InputSource` set by `Command::SetInput`:
   `Live` (rtrb ring buffer from a mic thread, adaptive jitter buffer: safety level doubles when dry, unused delay
   trimmed with a crossfade every 0.5 s, relaxes every 10 s) or `Loop` (WAV in memory); `input_peak`/`input_glitches`
   atomics for the UI); `clip::MidiClip` (name, loop length in beats, notes
@@ -180,7 +185,11 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   BPM drag + tap tempo, beats/bar, metronome, bar.beat + beat lights; re-sent with `apply` when a new Host starts), `track.rs` (`TrackUi`: one track's instrument, preset/knob values,
   clips (`SCENES` = 8 shown), volume dB, pan, mute, solo (Ctrl-click = exclusive), effects (`fx.rs`: `EffectUi` (info, values,
   enabled, preset) shown under the instrument (`editor_ui` = `instrument_ui` + `effects_ui`), On/Off, preset,
-  knobs, ▲▼ ✕, + Effect; commands only sent while a device is open, `set_up` rebuilds the chain), stereo meter
+  knobs, ▲▼ ✕, + Effect; commands only sent while a device is open, `set_up` rebuilds the chain; `chain_ui` is
+  shared by tracks and returns, `make_wet` sets "mix" to 100% on returns), sends A/B (`send_box`, dB, off =
+  `MIN_DB`), `returns.rs` (`ReturnUi`: default A = Reverb Hall, B = Delay Dotted Eighth, fully wet; return
+  columns after the tracks with meter/volume/pan/mute; clicking the name sets `editing_return` and the editor
+  shows its chain), stereo meter
   (`read_peaks`, `meter`, `volume_box`, `pan_box` helpers; master volume + meter under the scene column); `set_up` rebuilds it all on a new Host), `ui.rs`
   (collapsible device/MIDI/input setup, then the grid, clip panel and selected track's editor) with child
   module `ui/session.rs` (clip grid: track columns of painted clip cells (green = playing + progress, flashing =
@@ -207,7 +216,8 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `input.rs`, padded to full length; demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
   timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
   "ends silent" check), `render session [--bpm --metronome]` (`session.rs`: 4 tracks of example
-  clips, panned, 3 scenes launched just before bar lines, stop all; **stereo** WAV, prints L/R balance), `render effect <id> [--preset P|all] [--midi] [--input wav]` (`effect.rs`: demo pattern on the
+  clips, panned, sends to returns A (Hall reverb) and B (delay), 3 scenes launched just before bar lines,
+  stop all; **stereo** WAV, prints L/R balance), `render effect <id> [--preset P|all] [--midi] [--input wav]` (`effect.rs`: demo pattern on the
   subtractive synth (or input on an audio track) through the effect on track 0, stereo; also writes `-dry.wav`
   / `dry.wav`; keeps rendering (≤30 s extra) until 1 s below -80 dB so tails ring out; prints level change,
   CPU of the effect alone, runs checks; CI renders all presets),
