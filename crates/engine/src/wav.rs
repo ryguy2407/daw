@@ -1,5 +1,6 @@
-//! Reading WAV files as audio input (the render CLI's `--input`, the app's "loop a WAV
-//! file" input). Not real-time code: call it off the audio thread.
+//! Reading and writing WAV files: audio input (the render CLI's `--input`, the app's
+//! "loop a WAV file" input), renders, and audio clips saved with a project. Not
+//! real-time code: call it off the audio thread.
 
 use std::path::Path;
 
@@ -20,6 +21,27 @@ pub fn read(path: &Path) -> Result<(Vec<f32>, u32, u16), String> {
         }
     };
     Ok((samples.map_err(err)?, spec.sample_rate, spec.channels))
+}
+
+/// Write a 32-bit float WAV (`samples` interleaved if `channels` > 1), creating its
+/// folder if needed. Float keeps values above 1.0 instead of silently clamping them,
+/// so nothing is lost and the render checks see exactly what the engine produced.
+pub fn write(path: &Path, samples: &[f32], channels: u16, sample_rate: u32) -> Result<(), String> {
+    let spec = hound::WavSpec {
+        channels,
+        sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let err = |e: hound::Error| format!("{}: {e}", path.display());
+    let mut writer = hound::WavWriter::create(path, spec).map_err(err)?;
+    for &s in samples {
+        writer.write_sample(s).map_err(err)?;
+    }
+    writer.finalize().map_err(err)
 }
 
 /// A WAV file prepared as mono input at a chosen sample rate.

@@ -16,7 +16,7 @@ pub const MAX_SCENES: usize = 16;
 const MAX_EVENTS: usize = 512;
 
 /// When a launched clip starts: straight away, or on the next beat / bar boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Quantize {
     None,
     Beats(u32),

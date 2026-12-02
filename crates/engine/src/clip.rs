@@ -15,7 +15,7 @@ pub const RECORD_CAPACITY: usize = 4096;
 /// Loop length while recording with no length chosen yet: effectively endless.
 pub const OPEN_LENGTH: f64 = 1e6;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClipNote {
     /// Start, in beats from the start of the clip.
     pub start: f64,

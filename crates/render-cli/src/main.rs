@@ -759,23 +759,7 @@ fn check_file(path: &Path, expect_silent_end: bool) -> Result<bool, String> {
     Ok(passed)
 }
 
-/// Write a 32-bit float WAV. `samples` are interleaved if `channels` > 1.
+/// Write a 32-bit float WAV (see [`engine::wav::write`]).
 fn write_wav(path: &Path, samples: &[f32], channels: u16, sample_rate: u32) -> Result<(), String> {
-    let spec = hound::WavSpec {
-        channels,
-        sample_rate,
-        bits_per_sample: 32,
-        // Float WAVs keep values above 1.0 instead of silently clamping them, so the
-        // clipping check sees exactly what the engine produced.
-        sample_format: hound::SampleFormat::Float,
-    };
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    let err = |e: hound::Error| format!("{}: {e}", path.display());
-    let mut writer = hound::WavWriter::create(path, spec).map_err(err)?;
-    for &s in samples {
-        writer.write_sample(s).map_err(err)?;
-    }
-    writer.finalize().map_err(err)
+    engine::wav::write(path, samples, channels, sample_rate)
 }
