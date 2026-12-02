@@ -66,7 +66,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (milestone 7 in progress: projects)
 Agreed order (2026-12): milestone 7 (projects: save/load, export), then a **Clip View** editor (piano roll:
 draw/move/resize/delete notes, velocity, loop length; audio clip settings), then the Arrangement View.
-Milestone 7 plan: (1) save/load sets ✅ (2) export a scene to WAV (app) + `render project` (CLI)
+Milestone 7 plan: (1) save/load sets ✅ (2) export a scene to WAV (app) + `render project` (CLI) ✅
 (3) unsaved-changes warning + autosave.
 Milestone 5 (Session View) is done; grid controllers are untested on hardware so far.
 Milestone 6 plan: (1) stereo mixer: pan, solo, master ✅ (2) `Effect` trait + per-track effect chain +
@@ -171,7 +171,11 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `Audio{name,length,bpm,file, #[serde(skip)] data}`). A project = folder `projects_dir()` (Documents/DAW
   Projects, else data dir) `/<name>/<name>.dawset` + `Samples/trackN-sceneM.wav` (mono float). `save` writes
   WAVs, deletes stale `track*.wav`, writes JSON to `.tmp` then renames; `load` reads WAVs (missing → warning,
-  clip left out); `list()`, `path_for(name)`, `clean_name`, `name_of`. engine: `ClipNote`/`Quantize` derive serde;
+  clip left out); `list()`, `path_for(name)`, `clean_name`, `name_of`. `render.rs`: `ClipData::to_clip/from_clip`
+  (shared with the app), `build_host(p, sr)` (fresh Host from a set + warnings; tempo/bpb as queued commands),
+  `scene_bars` (longest clip, whole bars), `used_scenes`, `render(p, &[(scene, bars)], sr)` → stereo `Rendered`
+  (metronome off, quantize 1 bar, each scene launched `min(1 beat, half a bar)` before its bar line, stop all
+  before the end, ring out until 1 s < -80 dB (≥0.5 s, ≤30 s); loop under `assert_no_alloc`). engine: `ClipNote`/`Quantize` derive serde;
   `wav::write` (moved from render-cli).
 - `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
   New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
@@ -226,7 +230,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `toggle_record` picks the selected slot (or the track's first empty), `apply_recorded` mirrors engine notes, `ui/set.rs` (Project row above the transport: name, New, Open ▾ (`project::list`),
   Save (Ctrl+S), Save as… (name box, warns on overwrite), Folder, message; drop a .dawset to open; `to_project`
   via `TrackUi::to_file/from_file`, `EffectUi::to_device/from_device`, `ReturnUi::to_file/from_file`,
-  `TransportPanel::save_to/load_from`; open/new = `replace_set` → `restart_engine` (reopens the device, so
+  `TransportPanel::save_to/load_from`; Export… row (`ExportForm`: scene or all used in order, bars 0 = Auto) →
+  `project::render` on a background thread (mpsc result + repaint) → `<project dir or projects_dir/Untitled>/
+  Exports/<name>[ - scene N].wav`, message with peak (warns over 0 dB), Show button; open/new = `replace_set` → `restart_engine` (reopens the device, so
   `set_up` builds a fresh Host); recordings in progress aren't saved; `takes` continues from "Take n"),
   `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
@@ -242,6 +248,8 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   subtractive synth (or input on an audio track) through the effect on track 0, stereo; also writes `-dry.wav`
   / `dry.wav`; keeps rendering (≤30 s extra) until 1 s below -80 dB so tails ring out; prints level change,
   CPU of the effect alone, runs checks; CI renders all presets),
+  `render demo-project --out dir` / `render project x.dawset [--scene N --bars B]` (`set.rs`: the session demo
+  as a saved set; export via `project::render` + checks; CI saves, reloads and exports it),
   `render audio-loop --input v.wav` (`audio_loop.rs`:
   records 2 bars of input into an audio clip over the Bass clip, checks the take equals the input sample for
   sample, loops it 3x), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click

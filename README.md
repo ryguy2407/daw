@@ -190,6 +190,14 @@ The row at the very top: **New**, **Open** (lists your projects), **Save** (Ctrl
 name the first time), **Save as…** and **Folder** (shows the projects folder). You can also
 drop a `.dawset` file on the window to open it.
 
+**Export…** renders scenes to a stereo WAV (32-bit float) in the project's `Exports` folder:
+one scene, or every scene that has clips, one after another (a quick song sketch). **Bars** is
+how long each scene plays (**Auto**: its longest clip). Each scene starts on a bar line, the
+metronome is left out, and echoes and reverb ring out at the end. **Show** opens the folder.
+In WSL: `render demo-project --out renders/projects` writes a demo set, and
+`render project renders/projects/Demo/Demo.dawset --out demo.wav [--scene 2] [--bars 4]`
+exports a set and checks it.
+
 A project is a folder in `Documents/DAW Projects/<name>/`: `<name>.dawset` holds the set as
 readable JSON (tempo, tracks, instruments and their settings, mixer, effects, returns, MIDI
 clips), and `Samples/` holds audio clips as WAV files. Settings are saved by name, so a set

@@ -5,7 +5,7 @@
 //! changed by sending commands (tagged with the track's engine `slot`).
 
 use eframe::egui;
-use engine::{AudioClip, Clip, Command, Host, HostShared, MAX_RETURNS, MidiClip};
+use engine::{Clip, Command, Host, HostShared, MAX_RETURNS};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::fx::EffectUi;
@@ -494,20 +494,7 @@ impl TrackUi {
                 ));
                 continue;
             }
-            let clip = match clip {
-                Clip::Midi(m) => project::ClipData::Midi {
-                    name: m.name.clone(),
-                    length: m.length,
-                    notes: m.notes().to_vec(),
-                },
-                Clip::Audio(a) => project::ClipData::Audio {
-                    name: a.name.clone(),
-                    length: a.length,
-                    bpm: a.data.bpm(),
-                    file: String::new(),
-                    data: Some(a.data.clone()),
-                },
-            };
+            let clip = project::ClipData::from_clip(clip);
             clips.push(project::Slot { scene, clip });
         }
         project::Track {
@@ -572,27 +559,7 @@ impl TrackUi {
                 ));
                 continue;
             }
-            track.clips[s.scene] = match &s.clip {
-                project::ClipData::Midi {
-                    name,
-                    length,
-                    notes,
-                } => Some(MidiClip::new(name.clone(), *length, notes.clone()).into()),
-                project::ClipData::Audio {
-                    name,
-                    length,
-                    data: Some(data),
-                    ..
-                } => Some(
-                    AudioClip {
-                        name: name.clone(),
-                        data: data.clone(),
-                        length: *length,
-                    }
-                    .into(),
-                ),
-                project::ClipData::Audio { data: None, .. } => None,
-            };
+            track.clips[s.scene] = s.clip.to_clip();
         }
         track
     }
@@ -706,7 +673,7 @@ pub fn pan_box(ui: &mut egui::Ui, pan: &mut f32) -> bool {
 mod tests {
     use super::*;
     use crate::fx::EffectUi;
-    use engine::{AudioData, ClipNote};
+    use engine::{AudioClip, AudioData, ClipNote, MidiClip};
 
     #[test]
     fn a_track_survives_saving_and_loading() {

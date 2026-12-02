@@ -18,7 +18,7 @@ use crate::track::{self, TrackUi};
 
 mod controller;
 mod session;
-mod set;
+pub(crate) mod set;
 use crate::transport::TransportPanel;
 use crate::{keys, midi};
 
@@ -89,6 +89,12 @@ pub struct DawApp {
     project_message: Option<String>,
     /// Some(name being typed) while the "Save as" box is open.
     save_as: Option<String>,
+    /// The Export row, while open.
+    export: Option<set::ExportForm>,
+    /// An export rendering in the background: its result arrives here.
+    export_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Folder the last export went to (for the "Show" button).
+    export_dir: Option<PathBuf>,
 }
 
 impl DawApp {
@@ -125,6 +131,9 @@ impl DawApp {
             project_path: None,
             project_message: None,
             save_as: None,
+            export: None,
+            export_job: None,
+            export_dir: None,
         };
         app.refresh_devices();
         if let Some(d) = app.devices.first().cloned() {

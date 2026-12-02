@@ -5,6 +5,7 @@
 //! switching audio device does.
 
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 use eframe::egui;
 use engine::{MAX_RETURNS, MAX_TRACKS};
@@ -14,8 +15,18 @@ use project::Project;
 use super::DawApp;
 use crate::platform;
 use crate::returns::ReturnUi;
+use crate::track::SCENES;
 use crate::track::TrackUi;
 use crate::transport::TransportPanel;
+
+/// The Export row's choices.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExportForm {
+    /// None = every scene with clips, in order.
+    scene: Option<usize>,
+    /// Bars per scene; 0 = each scene's own length (its longest clip).
+    bars: u32,
+}
 
 impl DawApp {
     /// The whole set as a project, plus warnings about anything left out.
@@ -196,6 +207,14 @@ impl DawApp {
             if ui.button("Save as…").clicked() {
                 self.save_as = Some(String::new());
             }
+            let exporting = self.export_job.is_some();
+            if ui
+                .add_enabled(!exporting, egui::Button::new("Export…"))
+                .on_hover_text("Render scenes to a WAV file")
+                .clicked()
+            {
+                self.export = Some(self.export.unwrap_or_default());
+            }
             if ui
                 .button("Folder")
                 .on_hover_text("Show the projects folder")
@@ -205,14 +224,170 @@ impl DawApp {
             {
                 self.project_message = Some(e);
             }
-            if let Some(msg) = &self.project_message {
+            if exporting {
+                ui.spinner();
+                ui.weak("Exporting…");
+            } else if let Some(msg) = &self.project_message {
                 ui.weak(msg);
+            }
+            if !exporting
+                && let Some(dir) = &self.export_dir
+                && ui
+                    .small_button("Show")
+                    .on_hover_text("Show the exports folder")
+                    .clicked()
+                && let Err(e) = platform::open_folder(dir)
+            {
+                self.project_message = Some(e);
             }
         });
         if let Some(path) = open {
             self.open_project(path);
         }
         self.save_as_row(ui);
+        self.export_row(ui);
+        self.poll_export();
+    }
+
+    /// The Export row: which scenes, how long, and the Export button.
+    fn export_row(&mut self, ui: &mut egui::Ui) {
+        let Some(mut form) = self.export else {
+            return;
+        };
+        let used: Vec<usize> = (0..SCENES)
+            .filter(|&s| self.tracks.iter().any(|t| t.clips[s].is_some()))
+            .collect();
+        let mut go = false;
+        let mut cancel = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Export:");
+            let shown = match form.scene {
+                None => "All scenes, in order".to_string(),
+                Some(s) => format!("Scene {}", s + 1),
+            };
+            egui::ComboBox::from_id_salt("export scene")
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut form.scene, None, "All scenes, in order");
+                    for &s in &used {
+                        ui.selectable_value(&mut form.scene, Some(s), format!("Scene {}", s + 1));
+                    }
+                });
+            ui.label("Bars:");
+            ui.add(
+                egui::DragValue::new(&mut form.bars)
+                    .range(0..=256)
+                    .custom_formatter(|n, _| {
+                        if n == 0.0 {
+                            "Auto".into()
+                        } else {
+                            format!("{n}")
+                        }
+                    }),
+            )
+            .on_hover_text("Bars each scene plays (Auto: its longest clip)");
+            let ready = !used.is_empty();
+            if ui.add_enabled(ready, egui::Button::new("Export")).clicked() {
+                go = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+            if !ready {
+                ui.weak("Nothing to export: add some clips first");
+            }
+        });
+        self.export = if cancel { None } else { Some(form) };
+        if go {
+            self.export = None;
+            self.start_export(form, &used, ui.ctx());
+        }
+    }
+
+    /// Render in the background (it can take a few seconds) and write the WAV.
+    fn start_export(&mut self, form: ExportForm, used: &[usize], ctx: &egui::Context) {
+        let (p, warnings) = self.to_project();
+        let scenes = form.scene.map_or_else(|| used.to_vec(), |s| vec![s]);
+        let plan: Vec<(usize, u32)> = scenes
+            .iter()
+            .map(|&s| {
+                (
+                    s,
+                    if form.bars == 0 {
+                        project::scene_bars(&p, s)
+                    } else {
+                        form.bars
+                    },
+                )
+            })
+            .collect();
+        let name = self
+            .project_path
+            .as_deref()
+            .map_or_else(|| "Untitled".to_string(), project::name_of);
+        let Some(dir) = self
+            .project_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .map(|d| d.to_path_buf())
+            .or_else(|| project::projects_dir().map(|d| d.join("Untitled")))
+        else {
+            self.project_message = Some("Couldn't find a folder to export to".into());
+            return;
+        };
+        let dir = dir.join("Exports");
+        let file = match form.scene {
+            None => format!("{name}.wav"),
+            Some(s) => format!("{name} - scene {}.wav", s + 1),
+        };
+        let path = dir.join(file);
+        let sample_rate = self.sample_rate().map_or(48_000, |r| r.round() as u32);
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = project::render(&p, &plan, sample_rate);
+            let peak = r.audio.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+            let result = engine::wav::write(&path, &r.audio, 2, sample_rate).map(|()| {
+                let seconds = r.audio.len() as f64 / 2.0 / sample_rate as f64;
+                let mut msg = format!(
+                    "Exported {} ({seconds:.1} s, peak {:.1} dB)",
+                    path.file_name()
+                        .map_or_else(String::new, |f| f.to_string_lossy().into_owned()),
+                    20.0 * peak.max(1e-9).log10()
+                );
+                if peak > 1.0 {
+                    msg.push_str(". It goes over 0 dB: turn the master down and export again");
+                }
+                for w in warnings.iter().chain(&r.warnings) {
+                    msg.push_str(". ");
+                    msg.push_str(w);
+                }
+                msg
+            });
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        self.export_job = Some(rx);
+        self.export_dir = Some(dir);
+    }
+
+    /// Pick up a finished export's result.
+    fn poll_export(&mut self) {
+        let Some(rx) = &self.export_job else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.project_message =
+                    Some(result.unwrap_or_else(|e| format!("Export failed: {e}")));
+                self.export_job = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.project_message = Some("Export failed".into());
+                self.export_job = None;
+            }
+        }
     }
 
     /// The name box shown while saving under a new name.
