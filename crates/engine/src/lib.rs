@@ -20,7 +20,9 @@ pub mod wav;
 pub use audio_clip::{AudioClip, AudioData};
 pub use clip::{Clip, ClipNote, MidiClip};
 pub use effect::{Effect, EffectChain, MAX_EFFECTS, apply_effect_preset};
-pub use host::{Command, Garbage, Host, HostShared, MAX_TRACKS};
+pub use host::{
+    Command, Garbage, Host, HostShared, MAX_CHANNELS, MAX_RETURNS, MAX_TRACKS, return_channel,
+};
 pub use input::InputSource;
 pub use instrument::{
     Curve, Instrument, ParamDef, Preset, Unit, apply_preset, param_index, preset_values,

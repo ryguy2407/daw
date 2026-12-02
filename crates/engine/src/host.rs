@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crossbeam_queue::ArrayQueue;
+use dsp::Smoother;
 
 use crate::audio_clip::FADE_SECONDS;
 use crate::clip::{Clip, ClipNote};
@@ -23,6 +24,17 @@ use crate::{AtomicF32, AtomicF64, Instrument};
 /// Most tracks the engine can hold. Slots are created up front (empty ones cost
 /// nothing), so adding a track never allocates on the audio thread.
 pub const MAX_TRACKS: usize = 16;
+/// Return tracks (A, B): each has its own effects, fed by every track's send to it.
+pub const MAX_RETURNS: usize = 2;
+/// Mixer channels: the tracks, then the returns. Commands that take a `track` for
+/// volume, pan, mute and effects also accept a return's channel (see
+/// [`return_channel`]); [`HostShared::track_peaks`] has one per channel.
+pub const MAX_CHANNELS: usize = MAX_TRACKS + MAX_RETURNS;
+
+/// The mixer channel of return `i` (0 = A).
+pub const fn return_channel(i: usize) -> usize {
+    MAX_TRACKS + i
+}
 
 /// A message to the audio thread.
 pub enum Command {
@@ -70,7 +82,14 @@ pub enum Command {
         track: usize,
         pan: f32,
     },
-    /// While any track is soloed, only soloed tracks are heard.
+    /// How much of a track goes to return `send` (linear gain, 0 = none). Taken after
+    /// the track's volume and pan ("post-fader"), so muting a track mutes its sends.
+    SetSend {
+        track: usize,
+        send: usize,
+        gain: f32,
+    },
+    /// While any track is soloed, only soloed tracks are heard (returns stay on).
     SetTrackSolo {
         track: usize,
         solo: bool,
@@ -189,7 +208,8 @@ pub struct HostShared {
     pub track_voices: [AtomicU32; MAX_TRACKS],
     /// Loudest output sample per track, [left, right], since the UI last read it (the
     /// UI resets them), after the track's volume and pan. For level meters.
-    pub track_peaks: [[AtomicF32; 2]; MAX_TRACKS],
+    /// Indexed by mixer channel: tracks, then returns.
+    pub track_peaks: [[AtomicF32; 2]; MAX_CHANNELS],
     /// The same for the master output.
     pub master_peaks: [AtomicF32; 2],
     /// Loudest input sample since the UI last read it (the UI resets it to 0).
@@ -260,6 +280,8 @@ struct Track {
     effects: EffectChain,
     /// Volume, pan, mute, solo.
     strip: Strip,
+    /// Gain of the send to each return (gliding).
+    sends: [Smoother; MAX_RETURNS],
     /// Pass the audio input through.
     monitor: bool,
 }
@@ -272,9 +294,22 @@ impl Track {
             player: ClipPlayer::new(),
             effects: EffectChain::new(sample_rate),
             strip: Strip::new(sample_rate),
+            sends: std::array::from_fn(|_| Smoother::new(0.0, SEND_SMOOTH_MS, sample_rate)),
             monitor: false,
         }
     }
+}
+
+/// How quickly send changes take effect (ms).
+const SEND_SMOOTH_MS: f32 = 5.0;
+
+/// A return track: what the tracks send to it, through its effects, then its own
+/// volume and pan.
+struct Return {
+    effects: EffectChain,
+    strip: Strip,
+    /// The sends arriving this chunk: [left, right].
+    bus: [Vec<f32>; 2],
 }
 
 /// The audio-thread side. Create it off the audio thread, then move it into the
@@ -301,6 +336,7 @@ pub struct Host {
     mix: [Vec<f32>; 2],
     /// The master channel (its pan is a balance control).
     master: Strip,
+    returns: Vec<Return>,
     /// Holds one chunk of input audio, padded with silence if the caller ran short.
     in_scratch: Vec<f32>,
     /// Where live/looped input comes from (render CLI passes input directly instead).
@@ -340,6 +376,13 @@ impl Host {
             fade_step: (1.0 / (FADE_SECONDS * sample_rate as f64)) as f32,
             mix: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]],
             master: Strip::new(sample_rate),
+            returns: (0..MAX_RETURNS)
+                .map(|_| Return {
+                    effects: EffectChain::new(sample_rate),
+                    strip: Strip::new(sample_rate),
+                    bus: [vec![0.0; MAX_BLOCK], vec![0.0; MAX_BLOCK]],
+                })
+                .collect(),
             in_scratch: vec![0.0; MAX_BLOCK],
             input: None,
             source_scratch: vec![0.0; MAX_BLOCK],
@@ -612,31 +655,59 @@ impl Host {
         }
     }
 
+    /// A mixer channel's strip: a track's, or a return's (see [`MAX_CHANNELS`]).
+    fn strip_mut(&mut self, channel: usize) -> Option<&mut Strip> {
+        match channel.checked_sub(MAX_TRACKS) {
+            None => self.tracks.get_mut(channel).map(|t| &mut t.strip),
+            Some(r) => self.returns.get_mut(r).map(|r| &mut r.strip),
+        }
+    }
+
+    /// A mixer channel's effects.
+    fn chain_mut(&mut self, channel: usize) -> Option<&mut EffectChain> {
+        match channel.checked_sub(MAX_TRACKS) {
+            None => self.tracks.get_mut(channel).map(|t| &mut t.effects),
+            Some(r) => self.returns.get_mut(r).map(|r| &mut r.effects),
+        }
+    }
+
+    /// Volume of a track or return (`track` is a mixer channel).
     pub fn set_track_volume(&mut self, track: usize, gain: f32) {
-        if let Some(t) = self.tracks.get_mut(track)
+        if let Some(s) = self.strip_mut(track)
             && gain.is_finite()
         {
-            t.strip.volume = gain.clamp(0.0, 4.0);
+            s.volume = gain.clamp(0.0, 4.0);
         }
         self.update_strips();
     }
 
     pub fn set_track_mute(&mut self, track: usize, muted: bool) {
-        if let Some(t) = self.tracks.get_mut(track) {
-            t.strip.muted = muted;
+        if let Some(s) = self.strip_mut(track) {
+            s.muted = muted;
         }
         self.update_strips();
     }
 
     pub fn set_track_pan(&mut self, track: usize, pan: f32) {
-        if let Some(t) = self.tracks.get_mut(track)
+        if let Some(s) = self.strip_mut(track)
             && pan.is_finite()
         {
-            t.strip.pan = pan.clamp(-1.0, 1.0);
+            s.pan = pan.clamp(-1.0, 1.0);
         }
         self.update_strips();
     }
 
+    /// How much of `track` goes to return `send` (see [`Command::SetSend`]).
+    pub fn set_send(&mut self, track: usize, send: usize, gain: f32) {
+        if let Some(t) = self.tracks.get_mut(track)
+            && let Some(s) = t.sends.get_mut(send)
+            && gain.is_finite()
+        {
+            s.set_target(gain.clamp(0.0, 4.0));
+        }
+    }
+
+    /// Solo a track (not a return).
     pub fn set_track_solo(&mut self, track: usize, solo: bool) {
         if let Some(t) = self.tracks.get_mut(track) {
             t.strip.solo = solo;
@@ -652,23 +723,23 @@ impl Host {
         index: usize,
         effect: Box<dyn Effect>,
     ) -> Result<(), Box<dyn Effect>> {
-        match self.tracks.get_mut(track) {
-            Some(t) => t.effects.insert(index, effect),
+        match self.chain_mut(track) {
+            Some(c) => c.insert(index, effect),
             None => Err(effect),
         }
     }
 
     /// Set an effect's parameter (setting up a fresh host).
     pub fn set_effect_param(&mut self, track: usize, index: usize, id: usize, value: f32) {
-        if let Some(t) = self.tracks.get_mut(track) {
-            t.effects.set_param(index, id, value);
+        if let Some(c) = self.chain_mut(track) {
+            c.set_param(index, id, value);
         }
     }
 
     /// Switch an effect on or off straight away (setting up a fresh host).
     pub fn set_effect_enabled(&mut self, track: usize, index: usize, on: bool) {
-        if let Some(t) = self.tracks.get_mut(track) {
-            t.effects.snap_enabled(index, on);
+        if let Some(c) = self.chain_mut(track) {
+            c.snap_enabled(index, on);
         }
     }
 
@@ -689,6 +760,9 @@ impl Host {
         for t in &mut self.tracks {
             t.strip.update(any_solo);
         }
+        for r in &mut self.returns {
+            r.strip.update(false); // returns are never silenced by a solo
+        }
     }
 
     pub fn select_track(&mut self, track: usize) {
@@ -702,6 +776,12 @@ impl Host {
         let any_solo = self.any_solo();
         for t in &mut self.tracks {
             t.strip.snap(any_solo);
+            for s in &mut t.sends {
+                s.snap(s.target());
+            }
+        }
+        for r in &mut self.returns {
+            r.strip.snap(false);
         }
         self.master.snap(false);
     }
@@ -799,6 +879,9 @@ impl Host {
                         }
                         t.effects.reset();
                     }
+                    for r in &mut self.returns {
+                        r.effects.reset();
+                    }
                 }
                 Command::SetParam { track, id, value } => {
                     if let Some(inst) = self.instrument(track) {
@@ -814,6 +897,7 @@ impl Host {
                 Command::SetTrackMute { track, muted } => self.set_track_mute(track, muted),
                 Command::SetTrackPan { track, pan } => self.set_track_pan(track, pan),
                 Command::SetTrackSolo { track, solo } => self.set_track_solo(track, solo),
+                Command::SetSend { track, send, gain } => self.set_send(track, send, gain),
                 Command::SetMasterVolume(gain) => self.set_master_volume(gain),
                 Command::InsertEffect {
                     track,
@@ -825,17 +909,13 @@ impl Host {
                     }
                 }
                 Command::RemoveEffect { track, index } => {
-                    if let Some(e) = self
-                        .tracks
-                        .get_mut(track)
-                        .and_then(|t| t.effects.remove(index))
-                    {
+                    if let Some(e) = self.chain_mut(track).and_then(|c| c.remove(index)) {
                         self.throw_away(Garbage::Effect(e));
                     }
                 }
                 Command::MoveEffect { track, from, to } => {
-                    if let Some(t) = self.tracks.get_mut(track) {
-                        t.effects.move_effect(from, to);
+                    if let Some(c) = self.chain_mut(track) {
+                        c.move_effect(from, to);
                     }
                 }
                 Command::SetEffectParam {
@@ -844,13 +924,13 @@ impl Host {
                     id,
                     value,
                 } => {
-                    if let Some(t) = self.tracks.get_mut(track) {
-                        t.effects.set_param(index, id, value);
+                    if let Some(c) = self.chain_mut(track) {
+                        c.set_param(index, id, value);
                     }
                 }
                 Command::SetEffectEnabled { track, index, on } => {
-                    if let Some(t) = self.tracks.get_mut(track) {
-                        t.effects.set_enabled(index, on);
+                    if let Some(c) = self.chain_mut(track) {
+                        c.set_enabled(index, on);
                     }
                 }
                 Command::SetClip { track, slot, clip } => {
@@ -917,6 +997,9 @@ impl Host {
                     });
                     // Back to the mixer defaults (and its solo no longer counts).
                     t.strip = Strip::new(self.sample_rate);
+                    for send in &mut t.sends {
+                        send.snap(0.0);
+                    }
                     self.update_strips();
                     if let Some(old) = self.set_instrument(track, None) {
                         self.throw_away(Garbage::Instrument(old));
@@ -948,6 +1031,9 @@ impl Host {
                     let bpm = self.transport.bpm();
                     for t in &mut self.tracks {
                         t.effects.set_tempo(bpm);
+                    }
+                    for r in &mut self.returns {
+                        r.effects.set_tempo(bpm);
                     }
                 }
                 Command::SetBeatsPerBar(n) => self.transport.set_beats_per_bar(n),
@@ -1116,18 +1202,34 @@ impl Host {
                 let buf_r = &mut self.scratch_r[..frames];
                 buf_r.copy_from_slice(buf);
                 track.effects.process(buf, buf_r);
-                let (mut peak_l, mut peak_r) = (0.0f32, 0.0f32);
-                let frames_lr = buf.iter().zip(buf_r.iter());
-                for ((l, r), (&s_l, &s_r)) in mix_l.iter_mut().zip(mix_r.iter_mut()).zip(frames_lr)
-                {
-                    let (gl, gr) = track.strip.tick();
-                    let (sl, sr) = (s_l * gl, s_r * gr);
-                    peak_l = peak_l.max(sl.abs());
-                    peak_r = peak_r.max(sr.abs());
-                    *l += sl;
-                    *r += sr;
+                let peaks = apply_strip(&mut track.strip, buf, buf_r);
+                add_into(mix_l, mix_r, buf, buf_r, None);
+                raise_meter(&self.shared.track_peaks[t], peaks);
+                // Sends: the same (post-fader) sound, to each return.
+                for (send, ret) in track.sends.iter_mut().zip(self.returns.iter_mut()) {
+                    if send.is_settled() && send.current() == 0.0 {
+                        continue;
+                    }
+                    let [bus_l, bus_r] = &mut ret.bus;
+                    add_into(
+                        &mut bus_l[..frames],
+                        &mut bus_r[..frames],
+                        buf,
+                        buf_r,
+                        Some(send),
+                    );
                 }
-                raise_meter(&self.shared.track_peaks[t], [peak_l, peak_r]);
+            }
+            // Returns: what was sent to each, through its effects, into the mix.
+            for (i, ret) in self.returns.iter_mut().enumerate() {
+                let [bus_l, bus_r] = &mut ret.bus;
+                let (bus_l, bus_r) = (&mut bus_l[..frames], &mut bus_r[..frames]);
+                ret.effects.process(bus_l, bus_r);
+                let peaks = apply_strip(&mut ret.strip, bus_l, bus_r);
+                add_into(mix_l, mix_r, bus_l, bus_r, None);
+                raise_meter(&self.shared.track_peaks[return_channel(i)], peaks);
+                bus_l.fill(0.0);
+                bus_r.fill(0.0);
             }
             // The metronome goes into both sides.
             Self::add_clicks(&mut self.transport, &mut self.metronome, mix_l, mix_r);
@@ -1195,6 +1297,35 @@ impl Host {
             *l += click;
             *r += click;
         }
+    }
+}
+
+/// Apply a strip's (volume, pan) gains to a stereo buffer, returning its peaks.
+fn apply_strip(strip: &mut Strip, left: &mut [f32], right: &mut [f32]) -> [f32; 2] {
+    let (mut peak_l, mut peak_r) = (0.0f32, 0.0f32);
+    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+        let (gl, gr) = strip.tick();
+        *l *= gl;
+        *r *= gr;
+        peak_l = peak_l.max(l.abs());
+        peak_r = peak_r.max(r.abs());
+    }
+    [peak_l, peak_r]
+}
+
+/// Add a stereo buffer into another, times a gliding `gain` if given.
+fn add_into(
+    to_l: &mut [f32],
+    to_r: &mut [f32],
+    from_l: &[f32],
+    from_r: &[f32],
+    mut gain: Option<&mut Smoother>,
+) {
+    let to = to_l.iter_mut().zip(to_r.iter_mut());
+    for ((l, r), (&fl, &fr)) in to.zip(from_l.iter().zip(from_r)) {
+        let g = gain.as_mut().map_or(1.0, |s| s.tick());
+        *l += fl * g;
+        *r += fr * g;
     }
 }
 
@@ -1456,6 +1587,49 @@ mod tests {
         host.process(&mut buf, 2);
         assert!((buf[2 * 4799] - 1.5).abs() < 1e-6);
         assert!(matches!(shared.garbage.pop(), Some(Garbage::Effect(_))));
+    }
+
+    #[test]
+    fn sends_reach_returns_after_the_fader() {
+        use crate::effect::tests::Gain;
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        host.set_instrument(1, dummy());
+        // Return B doubles whatever reaches it, then is panned hard right.
+        let double = Box::new(Gain {
+            gain: 2.0,
+            label: 0.0,
+        });
+        host.insert_effect(return_channel(1), 0, double)
+            .ok()
+            .unwrap();
+        host.set_track_pan(return_channel(1), 1.0);
+        // Track 0 sends half to B; track 1 sends nothing.
+        host.set_send(0, 1, 0.5);
+        host.snap_volumes();
+        note_on(&shared, 60);
+        shared.send(Command::SelectTrack(1));
+        note_on(&shared, 62);
+        let mut buf = [0.0f32; 2 * 64];
+        host.process(&mut buf, 2);
+        // Left: both tracks (0.5 + 0.5). Right: same, plus B: 0.5 x 0.5 x 2 x sqrt 2.
+        let b = 0.5 * 0.5 * 2.0 * std::f32::consts::SQRT_2;
+        assert!((buf[126] - 1.0).abs() < 1e-5, "left {}", buf[126]);
+        assert!((buf[127] - (1.0 + b)).abs() < 1e-5, "right {}", buf[127]);
+        let meter = &shared.track_peaks[return_channel(1)];
+        assert!((meter[1].get() - b).abs() < 1e-5 && meter[0].get() < 1e-6);
+
+        // Soloing track 1 silences track 0, sends included; the return stays on.
+        host.set_track_solo(1, true);
+        host.snap_volumes();
+        host.process(&mut buf, 2);
+        assert!((buf[126] - 0.5).abs() < 1e-5 && (buf[127] - 0.5).abs() < 1e-5);
+        // Solo track 0 instead: its send comes back.
+        host.set_track_solo(1, false);
+        host.set_track_solo(0, true);
+        host.snap_volumes();
+        host.process(&mut buf, 2);
+        assert!((buf[127] - (0.5 + b)).abs() < 1e-5, "{}", buf[127]);
     }
 
     #[test]
