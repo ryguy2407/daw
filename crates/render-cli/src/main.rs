@@ -8,6 +8,8 @@
 //!     cargo run -p render-cli -- instrument vocoder --input voice.wav --midi voice.mid --out robot.wav
 //!     cargo run -p render-cli -- audio-loop --input voice.wav --out loop.wav
 //!     cargo run -p render-cli -- effect filter --preset Wobble --out wobble.wav
+//!     cargo run -p render-cli -- demo-project --out renders/projects
+//!     cargo run -p render-cli -- project renders/projects/Demo/Demo.dawset --out demo.wav
 //!     cargo run -p render-cli -- list
 //!     cargo run -p render-cli -- check some.wav
 
@@ -17,6 +19,7 @@ mod clicks;
 mod effect;
 mod pattern;
 mod session;
+mod set;
 mod song;
 mod voice;
 
@@ -123,6 +126,30 @@ enum Command {
         #[arg(long, default_value_t = 48_000)]
         sample_rate: u32,
         /// Output WAV file (or directory, with --preset all).
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// Export scenes of a saved set (.dawset) to a WAV, like the app's Export, and
+    /// check it.
+    Project {
+        /// The set file.
+        file: PathBuf,
+        /// Scene to play (from 1). Without it: every scene with clips, in order.
+        #[arg(long, short)]
+        scene: Option<usize>,
+        /// Bars per scene [default: each scene's longest clip].
+        #[arg(long, short)]
+        bars: Option<u32>,
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Output .wav file.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// Write the `session` demo (4 tracks, 3 scenes, reverb and delay returns) as a
+    /// set to open in the app.
+    DemoProject {
+        /// Folder to put the Demo project folder in.
         #[arg(long, short)]
         out: PathBuf,
     },
@@ -254,6 +281,14 @@ fn main() -> ExitCode {
             };
             effect::render(&id, preset.as_deref(), &src, &out)
         }),
+        Command::Project {
+            file,
+            scene,
+            bars,
+            sample_rate,
+            out,
+        } => set::export(&file, scene, bars, sample_rate, &out),
+        Command::DemoProject { out } => set::write_demo(&out),
         Command::DemoMidi {
             tempo,
             transpose,

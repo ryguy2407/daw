@@ -12,7 +12,7 @@ use engine::{Command, Host, HostShared, MidiClip, apply_preset};
 use instruments::INSTRUMENTS;
 
 /// (instrument id, preset, example clip name, scenes it's in, pan, sends to A and B).
-type TrackSpec = (
+pub type TrackSpec = (
     &'static str,
     &'static str,
     &'static str,
@@ -20,7 +20,7 @@ type TrackSpec = (
     f32,
     [f32; 2],
 );
-const TRACKS: [TrackSpec; 4] = [
+pub const TRACKS: [TrackSpec; 4] = [
     (
         "subtractive",
         "Fat Bass",
@@ -42,7 +42,7 @@ const TRACKS: [TrackSpec; 4] = [
 ];
 
 /// The return tracks: (effect id, preset), fully wet.
-const RETURNS: [(&str, &str); 2] = [("reverb", "Hall"), ("delay", "Dotted Eighth")];
+pub const RETURNS: [(&str, &str); 2] = [("reverb", "Hall"), ("delay", "Dotted Eighth")];
 
 /// (beat, what to press). Each launch lands on the next bar (every 4 beats).
 fn script() -> Vec<(f64, Command)> {
