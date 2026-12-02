@@ -909,7 +909,12 @@ fn bar_lines(ui: &egui::Ui, painter: &egui::Painter, rect: egui::Rect, length: f
 }
 
 /// An audio clip's waveform (loudness over time) with bar lines and the playhead.
-fn wave_preview(ui: &mut egui::Ui, clip: &AudioClip, beats_per_bar: u32, playhead: Option<f64>) {
+pub(super) fn wave_preview(
+    ui: &mut egui::Ui,
+    clip: &AudioClip,
+    beats_per_bar: u32,
+    playhead: Option<f64>,
+) {
     let width = ui.available_width().clamp(200.0, 900.0);
     let (rect, _) = ui.allocate_exact_size(vec2(width, 80.0), Sense::hover());
     let painter = ui.painter_at(rect);

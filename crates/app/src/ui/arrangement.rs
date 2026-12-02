@@ -65,6 +65,9 @@ pub struct ArrangementView {
     marker_drag: bool,
     /// What was right-clicked: (index into tracks, song position, clip under it).
     menu: Option<(usize, f64, Option<usize>)>,
+    /// The timeline was clicked last (not the piano roll): Delete and Ctrl+D act on
+    /// the selected clip.
+    focused: bool,
 }
 
 impl Default for ArrangementView {
@@ -78,6 +81,7 @@ impl Default for ArrangementView {
             drag: None,
             marker_drag: false,
             menu: None,
+            focused: false,
         }
     }
 }
@@ -272,8 +276,8 @@ impl DawApp {
         self.arrangement_toolbar(ui);
         ui.add_space(4.0);
         self.timeline(ui);
-        ui.add_space(2.0);
-        self.placement_row(ui);
+        ui.add_space(4.0);
+        self.placement_editor(ui);
     }
 
     fn arrangement_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -387,6 +391,17 @@ impl DawApp {
         let edge = EDGE_PX as f64 / ppb;
         let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
         let primary_down = ui.input(|i| i.pointer.primary_down());
+
+        // Which was clicked last, the timeline or something else (the piano roll)?
+        if primary_pressed {
+            let here = ruler_resp.is_pointer_button_down_on()
+                || lanes_resp.is_pointer_button_down_on()
+                || headers_resp.is_pointer_button_down_on();
+            self.arrangement.focused = here;
+            if here {
+                self.roll.clear_selection();
+            }
+        }
 
         // Ruler: press or drag to move the start marker.
         if primary_pressed && ruler_resp.is_pointer_button_down_on() {
@@ -526,7 +541,7 @@ impl DawApp {
 
         // Keys: Delete, Ctrl+D, Esc.
         let typing = ui.ctx().memory(|m| m.focused().is_some());
-        if !typing && self.arrangement.drag.is_none() {
+        if !typing && self.arrangement.drag.is_none() && self.arrangement.focused {
             let (del, dup, esc) = ui.input_mut(|i| {
                 (
                     i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
@@ -739,42 +754,110 @@ impl DawApp {
         }
     }
 
-    /// Under the timeline: the selected clip's details.
-    fn placement_row(&mut self, ui: &mut egui::Ui) {
+    /// Under the timeline: the selected clip, to edit. Its notes, name and loop length
+    /// belong to this copy only (not the session clip it came from).
+    fn placement_editor(&mut self, ui: &mut egui::Ui) {
         let Some((i, index)) = self.selected_placement() else {
+            ui.weak("Click a clip on the timeline to edit it here.");
             return;
         };
-        let p = &self.tracks[i].arrangement[index];
-        let per_bar = self.transport.beats_per_bar().max(1) as f64;
+        let p = self.tracks[i].arrangement[index].clone();
+        let slot = self.tracks[i].slot;
+        let per_bar = self.transport.beats_per_bar().max(1);
+        let bar = per_bar as f64;
         let bar_beat = |beat: f64| {
-            let bars = (beat / per_bar).floor();
+            let bars = (beat / bar).floor();
             format!(
                 "{}.{}",
                 bars as i64 + 1,
-                ((beat - bars * per_bar) + 1.0).floor() as i64
+                ((beat - bars * bar) + 1.0).floor() as i64
             )
         };
-        let (start, length, name) = (p.start, p.length, p.clip.name().to_string());
-        let loops = length / p.clip.length().max(MIN_LENGTH);
-        ui.horizontal(|ui| {
-            ui.strong(name);
+        // A changed copy of this clip goes back in its place.
+        let mut changed: Option<(Clip, bool)> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("Timeline clip: track {}", slot + 1));
+            let mut name = p.clip.name().to_string();
+            if ui
+                .add(egui::TextEdit::singleline(&mut name).desired_width(110.0))
+                .on_hover_text("Clip name")
+                .changed()
+            {
+                let mut c = p.clip.clone();
+                c.set_name(name);
+                changed = Some((c, true));
+            }
             ui.label(format!(
-                "starts at {} · {:.2} bars{}",
-                bar_beat(start),
-                length / per_bar,
-                if loops > 1.0 + 1e-9 {
-                    format!(" (the clip plays {loops:.2} times)")
-                } else {
-                    String::new()
-                }
+                "at {} · {:.2} bars on the timeline",
+                bar_beat(p.start),
+                p.length / bar
             ));
+            let mut loop_bars = (p.clip.length() / bar).max(0.25);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut loop_bars)
+                        .range(0.25..=64.0)
+                        .speed(0.05)
+                        .max_decimals(2)
+                        .prefix("Loop: ")
+                        .suffix(" bars"),
+                )
+                .on_hover_text(
+                    "Length of the clip's loop: if the timeline clip is longer, it repeats",
+                )
+                .changed()
+            {
+                let mut c = p.clip.clone();
+                c.set_length(loop_bars * bar);
+                changed = Some((c, true));
+            }
             if ui.small_button("Duplicate").clicked() {
                 self.duplicate_placement(i, index);
             }
             if ui.small_button("Delete").clicked() {
                 self.delete_placement(i, index);
             }
+            self.undo_buttons(ui);
         });
+        if self.selected_placement() != Some((i, index)) {
+            return; // deleted or duplicated just now
+        }
+        let beat = self.shared.beat.get();
+        let playhead = (self.shared.playing.load(Ordering::Relaxed)
+            && self.shared.following[slot].load(Ordering::Relaxed)
+            && beat >= p.start
+            && beat < p.end())
+        .then(|| p.clip_pos(beat));
+        match &p.clip {
+            Clip::Midi(m) => {
+                let key = (slot, SCENES + index);
+                let out = self.roll.show(ui, key, m, per_bar, playhead);
+                for (note, on) in out.audition {
+                    self.shared.send(if on {
+                        Command::NoteOn {
+                            note,
+                            velocity: 0.8,
+                        }
+                    } else {
+                        Command::NoteOff { note }
+                    });
+                }
+                if let Some(edited) = out.commit {
+                    changed = Some((edited.into(), false));
+                }
+                ui.weak(
+                    "Click: add a note · drag: move · drag the end: resize · double/right-click: \
+                     remove · Shift-drag: box select · bars underneath: velocity · Alt: no snap",
+                );
+            }
+            Clip::Audio(a) => super::session::wave_preview(ui, a, per_bar, playhead),
+        }
+        if let Some((clip, mergeable)) = changed {
+            let mut lane = self.tracks[i].arrangement.clone();
+            lane[index] = Placement { clip, ..p };
+            self.edit_lanes_merging(vec![(i, lane)], mergeable);
+            self.arrangement.selected = Some((slot, index));
+        }
     }
 }
 

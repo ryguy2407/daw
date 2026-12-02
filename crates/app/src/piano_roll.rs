@@ -215,6 +215,11 @@ fn group_of(notes: &[ClipNote], group: &[ClipNote]) -> Vec<(usize, ClipNote)> {
 }
 
 impl PianoRoll {
+    /// Forget the selected notes (so Delete doesn't remove them).
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+    }
+
     /// Show the clip from scratch: the whole loop across, centred on its notes.
     fn reset_view(&mut self, clip: &MidiClip, rows: f32) {
         self.view_start = 0.0;

@@ -91,12 +91,18 @@ impl History {
             && last.mergeable
             && last.slot == slot
             && last.change.target() == change.target()
+            && matches!(&last.change, Change::Clip(..)) == matches!(&change, Change::Clip(..))
+            && !matches!(&change, Change::Lanes(l) if l.len() != 1)
             && now.duration_since(last.at) < MERGE_WITHIN
         {
             // Keep the first edit's "before", take this one's "after".
-            if let (Change::Clip(_, _, after), Change::Clip(_, _, new)) = (&mut last.change, change)
-            {
-                *after = new;
+            match (&mut last.change, change) {
+                (Change::Clip(_, _, after), Change::Clip(_, _, new)) => *after = new,
+                // One timeline each (the same one: `slot` matched).
+                (Change::Lanes(old), Change::Lanes(new)) if old.len() == 1 && new.len() == 1 => {
+                    old[0].2 = new.into_iter().next().unwrap().2;
+                }
+                _ => {}
             }
             last.at = now;
             return;
@@ -133,6 +139,16 @@ impl DawApp {
     /// Replace timelines (`(index into tracks, new timeline)`, here and in the
     /// engine) as one undoable edit.
     pub(super) fn edit_lanes(&mut self, lanes: Vec<(usize, Vec<Placement>)>) {
+        self.edit_lanes_merging(lanes, false);
+    }
+
+    /// [`edit_lanes`](Self::edit_lanes), and `mergeable`: a step of a drag or of typing
+    /// (see [`MERGE_WITHIN`]).
+    pub(super) fn edit_lanes_merging(
+        &mut self,
+        lanes: Vec<(usize, Vec<Placement>)>,
+        mergeable: bool,
+    ) {
         let Some(&(first, _)) = lanes.first() else {
             return;
         };
@@ -143,7 +159,7 @@ impl DawApp {
             track.set_arrangement(placements, &self.shared);
         }
         let slot = self.tracks[first].slot;
-        self.history.record(slot, Change::Lanes(changes), false);
+        self.history.record(slot, Change::Lanes(changes), mergeable);
     }
 
     pub(super) fn undo(&mut self) {
