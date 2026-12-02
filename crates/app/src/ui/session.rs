@@ -115,12 +115,13 @@ impl DawApp {
         let rec = RecordState::unpack(self.shared.record_state.load(Ordering::Relaxed));
         let per_bar = self.transport.beats_per_bar();
         // Flash pending launches twice a second.
-        let flash = (ui.input(|i| i.time) * 4.0) as i64 % 2 == 0;
+        let now = ui.input(|i| i.time);
+        let flash = (now * 4.0) as i64 % 2 == 0;
 
         egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 for (i, t) in self.tracks.iter_mut().enumerate() {
-                    t.read_meter(&self.shared);
+                    t.read_meter(&self.shared, now);
                     let state =
                         ClipState::unpack(self.shared.clip_states[t.slot].load(Ordering::Relaxed));
                     let position = self.shared.clip_positions[t.slot].get();
@@ -183,7 +184,7 @@ impl DawApp {
                                 stop_track = Some(t.slot);
                             }
                             ui.add_space(4.0);
-                            track::meter(ui, t.level, TRACK_WIDTH);
+                            t.meter.ui(ui, TRACK_WIDTH);
                             ui.horizontal(|ui| {
                                 if track::volume_box(ui, &mut t.volume_db) {
                                     self.shared.send(Command::SetTrackVolume {
@@ -237,7 +238,7 @@ impl DawApp {
                 // Return tracks: no clips, just their mixer controls (lined up with the
                 // tracks'); click the name to edit their effects.
                 for (k, r) in self.returns.iter_mut().enumerate() {
-                    r.read_meter(&self.shared);
+                    r.read_meter(&self.shared, now);
                     let selected = self.editing_return == Some(k);
                     let frame = egui::Frame::group(ui.style()).fill(if selected {
                         ui.visuals().selection.bg_fill.gamma_multiply(0.35)
@@ -259,7 +260,7 @@ impl DawApp {
                             let row = CELL_H + ui.spacing().item_spacing.y;
                             ui.add_space((SCENES + 1) as f32 * row);
                             ui.add_space(4.0);
-                            track::meter(ui, r.level, TRACK_WIDTH);
+                            r.meter.ui(ui, TRACK_WIDTH);
                             let ch = r.channel();
                             ui.horizontal(|ui| {
                                 if track::volume_box(ui, &mut r.volume_db) {
@@ -376,9 +377,16 @@ impl DawApp {
     /// The master channel, at the bottom of the scene column (lined up with the
     /// tracks' mixer controls).
     fn master_strip(&mut self, ui: &mut egui::Ui) {
-        track::read_peaks(&self.shared.master_peaks, &mut self.master_level);
+        let now = ui.input(|i| i.time);
+        self.master_meter.update(&self.shared.master_peaks, now);
+        // While anything is sounding (or a meter is still falling), redraw at ~30 fps
+        // so the meters move smoothly; otherwise the slower idle redraw is enough.
+        if self.master_meter.is_active() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
         ui.add_space(4.0);
-        track::meter(ui, self.master_level, SCENE_WIDTH);
+        self.master_meter.ui(ui, SCENE_WIDTH);
         if track::volume_box(ui, &mut self.master_db) {
             self.shared
                 .send(Command::SetMasterVolume(track::db_to_gain(self.master_db)));

@@ -4,6 +4,7 @@ mod fx;
 mod input;
 mod keys;
 mod knob;
+mod meter;
 mod midi;
 mod platform;
 mod presets;

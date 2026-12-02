@@ -141,7 +141,9 @@ blue/yellow = MIDI clip, orange = audio clip, green = playing, flashing = waitin
 
 Each track column has its own instrument. Click a track's name to select it: the computer
 keyboard and MIDI keyboard play the selected track, and its instrument and knobs show below.
-Under each track: a stereo level meter, the volume in dB and the pan (**50L** … **C** … **50R**;
+Under each track: a stereo level meter (left bar above right; the white line holds the
+recent peak; the tick marks 0 dB; the little light on the right turns red if it ever went
+over 0 dB, click it to clear; hover for exact levels), the volume in dB and the pan (**50L** … **C** … **50R**;
 drag them, double-click to reset), **Mute**, and **Solo** (only soloed tracks are heard;
 Ctrl-click solos just that one), and the sends **A** and **B** (how much goes to each return
 track; drag up from "off", double-click for off). **Master** under the scenes sets the overall

@@ -7,7 +7,7 @@ use eframe::egui;
 use engine::{Host, HostShared, MAX_RETURNS, return_channel};
 
 use crate::fx::{EffectUi, chain_ui, make_wet};
-use crate::track::read_peaks;
+use crate::meter::Meter;
 
 pub struct ReturnUi {
     /// 0 = A, 1 = B.
@@ -16,7 +16,7 @@ pub struct ReturnUi {
     pub volume_db: f32,
     pub pan: f32,
     pub muted: bool,
-    pub level: [f32; 2],
+    pub meter: Meter,
 }
 
 /// "A", "B", ...
@@ -35,7 +35,7 @@ impl ReturnUi {
             volume_db: 0.0,
             pan: 0.0,
             muted: false,
-            level: [0.0; 2],
+            meter: Meter::default(),
         }
     }
 
@@ -76,8 +76,8 @@ impl ReturnUi {
         }
     }
 
-    pub fn read_meter(&mut self, shared: &HostShared) {
-        read_peaks(&shared.track_peaks[self.channel()], &mut self.level);
+    pub fn read_meter(&mut self, shared: &HostShared, now: f64) {
+        self.meter.update(&shared.track_peaks[self.channel()], now);
     }
 
     /// The editor shown when the return is selected: its effects.

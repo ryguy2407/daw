@@ -63,11 +63,11 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 6 in progress: mixer and effects)
+### Current state (milestone 6 done: mixer and effects; next: milestone 7, projects)
 Milestone 5 (Session View) is done; grid controllers are untested on hardware so far.
 Milestone 6 plan: (1) stereo mixer: pan, solo, master ✅ (2) `Effect` trait + per-track effect chain +
 filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync for delay and filter LFO ✅ (4) sends/returns (2 return tracks) ✅
-(5) mixer polish: peak hold, clip lights.
+(5) mixer polish: peak hold, clip lights ✅. Milestone 6 is done.
 
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
   at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
@@ -189,7 +189,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   shared by tracks and returns, `make_wet` sets "mix" to 100% on returns), sends A/B (`send_box`, dB, off =
   `MIN_DB`), `returns.rs` (`ReturnUi`: default A = Reverb Hall, B = Delay Dotted Eighth, fully wet; return
   columns after the tracks with meter/volume/pan/mute; clicking the name sets `editing_return` and the editor
-  shows its chain), stereo meter
+  shows its chain), `meter.rs` (`Meter`: stereo bars -60..+6 dB falling 24 dB/s (time-based), 1.5 s peak-hold
+  line, latching clip light (>1.0) cleared by click, 0 dB tick, hover text; `is_active` → ~30 fps redraw;
+  used by tracks, returns, master), stereo meter
   (`read_peaks`, `meter`, `volume_box`, `pan_box` helpers; master volume + meter under the scene column); `set_up` rebuilds it all on a new Host), `ui.rs`
   (collapsible device/MIDI/input setup, then the grid, clip panel and selected track's editor) with child
   module `ui/session.rs` (clip grid: track columns of painted clip cells (green = playing + progress, flashing =

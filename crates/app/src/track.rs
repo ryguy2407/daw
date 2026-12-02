@@ -5,11 +5,12 @@
 //! changed by sending commands (tagged with the track's engine `slot`).
 
 use eframe::egui;
-use engine::{AtomicF32, Clip, Command, Host, HostShared, MAX_RETURNS};
+use engine::{Clip, Command, Host, HostShared, MAX_RETURNS};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::fx::EffectUi;
 use crate::knob::knob;
+use crate::meter::Meter;
 use crate::platform;
 use crate::presets::{self, UserPreset};
 
@@ -52,8 +53,7 @@ pub struct TrackUi {
     pub pan: f32,
     pub muted: bool,
     pub solo: bool,
-    /// Meter levels shown, [left, right].
-    pub level: [f32; 2],
+    pub meter: Meter,
     /// The effect chain, in order.
     pub effects: Vec<EffectUi>,
     /// Send level (dB) to each return; [`MIN_DB`] = off.
@@ -78,7 +78,7 @@ impl TrackUi {
             pan: 0.0,
             muted: false,
             solo: false,
-            level: [0.0; 2],
+            meter: Meter::default(),
             effects: Vec::new(),
             sends_db: [MIN_DB; MAX_RETURNS],
         };
@@ -476,9 +476,9 @@ impl TrackUi {
         });
     }
 
-    /// Update the meter from the audio thread's peaks.
-    pub fn read_meter(&mut self, shared: &HostShared) {
-        read_peaks(&shared.track_peaks[self.slot], &mut self.level);
+    /// Update the meter from the audio thread's peaks (`now` in seconds).
+    pub fn read_meter(&mut self, shared: &HostShared, now: f64) {
+        self.meter.update(&shared.track_peaks[self.slot], now);
     }
 }
 
@@ -488,42 +488,6 @@ pub fn db_to_gain(db: f32) -> f32 {
         0.0
     } else {
         10f32.powf(db / 20.0)
-    }
-}
-
-/// Update meter levels from the audio thread's [left, right] peaks (read and reset
-/// them): jump up to a new peak, fall back slowly.
-pub fn read_peaks(peaks: &[AtomicF32; 2], level: &mut [f32; 2]) {
-    for (p, l) in peaks.iter().zip(level.iter_mut()) {
-        *l = p.get().max(*l * 0.85);
-        p.set(0.0);
-    }
-}
-
-/// A small stereo level meter (left bar above right): green, then yellow above
-/// -12 dB, red above -3 dB.
-pub fn meter(ui: &mut egui::Ui, level: [f32; 2], width: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 7.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
-    for (side, &level) in level.iter().enumerate() {
-        let db = 20.0 * level.max(1e-6).log10();
-        let fill = ((db - MIN_DB) / -MIN_DB).clamp(0.0, 1.0);
-        if fill > 0.0 {
-            let colour = if db > -3.0 {
-                egui::Color32::from_rgb(230, 70, 60)
-            } else if db > -12.0 {
-                egui::Color32::from_rgb(230, 200, 60)
-            } else {
-                egui::Color32::from_rgb(90, 200, 100)
-            };
-            let top = rect.top() + side as f32 * 4.0;
-            let bar = egui::Rect::from_min_size(
-                egui::pos2(rect.left(), top),
-                egui::vec2(rect.width() * fill, 3.0),
-            );
-            painter.rect_filled(bar, 1.0, colour);
-        }
     }
 }
 

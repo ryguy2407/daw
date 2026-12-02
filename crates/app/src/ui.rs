@@ -10,6 +10,7 @@ use instruments::INSTRUMENTS;
 use crate::audio::{self, AudioDevice, AudioOutput};
 use crate::controller::{Controller, Model};
 use crate::input::InputPanel;
+use crate::meter::Meter;
 use crate::returns::ReturnUi;
 use crate::screenshot::Screenshot;
 use crate::track::{self, TrackUi};
@@ -58,7 +59,7 @@ pub struct DawApp {
     editing_return: Option<usize>,
     /// Master volume (dB) and meter levels.
     master_db: f32,
-    master_level: [f32; 2],
+    master_meter: Meter,
     /// Index into `tracks` of the track being edited and played live.
     current: usize,
     /// The clip slot clicked last: (track slot, scene).
@@ -102,7 +103,7 @@ impl DawApp {
             returns: ReturnUi::defaults(),
             editing_return: None,
             master_db: 0.0,
-            master_level: [0.0; 2],
+            master_meter: Meter::default(),
             current: 0,
             selected_clip: None,
             midi_path: String::new(),
