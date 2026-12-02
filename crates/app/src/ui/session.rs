@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use eframe::egui::{self, Color32, Sense, Stroke, StrokeKind, vec2};
-use engine::{ClipState, Command, MAX_TRACKS, MidiClip, RecordEvent, RecordState};
+use engine::audio_clip::FREE_RECORD_SECONDS;
+use engine::{AudioClip, Clip, ClipState, Command, MAX_TRACKS, MidiClip, RecordEvent, RecordState};
 
 use super::DawApp;
 use crate::track::{self, SCENES};
@@ -22,6 +23,7 @@ const CELL_H: f32 = 22.0;
 const PLAYING: Color32 = Color32::from_rgb(70, 170, 90);
 const PLAYING_DIM: Color32 = Color32::from_rgb(40, 95, 55);
 const CLIP: Color32 = Color32::from_rgb(70, 95, 140);
+const AUDIO_CLIP: Color32 = Color32::from_rgb(150, 100, 50);
 const RECORDING: Color32 = Color32::from_rgb(200, 50, 50);
 const RECORDING_DIM: Color32 = Color32::from_rgb(110, 35, 35);
 
@@ -30,7 +32,7 @@ const GRID: [(f64, &str); 4] = [(1.0, "1/4"), (0.5, "1/8"), (0.25, "1/16"), (0.1
 
 /// How a clip slot should look.
 struct Cell<'a> {
-    clip: Option<&'a MidiClip>,
+    clip: Option<&'a Clip>,
     playing: bool,
     /// Waiting to launch.
     pending: bool,
@@ -52,7 +54,8 @@ fn clip_cell(ui: &mut egui::Ui, cell: Cell, flash: bool) -> egui::Response {
         Some(_) if cell.playing && cell.pending && flash => PLAYING_DIM,
         Some(_) if cell.playing => PLAYING,
         Some(_) if cell.pending && flash => PLAYING_DIM,
-        Some(_) => CLIP,
+        Some(Clip::Audio(_)) => AUDIO_CLIP,
+        Some(Clip::Midi(_)) => CLIP,
     };
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, fill);
@@ -67,7 +70,7 @@ fn clip_cell(ui: &mut egui::Ui, cell: Cell, flash: bool) -> egui::Response {
         painter.text(
             rect.left_center() + vec2(5.0, 0.0),
             egui::Align2::LEFT_CENTER,
-            format!("{marker} {}", clip.name),
+            format!("{marker} {}", clip.name()),
             egui::FontId::proportional(13.0),
             Color32::WHITE,
         );
@@ -285,25 +288,70 @@ impl DawApp {
         });
     }
 
-    /// Record pressed (button or F9): finish the recording in progress, or start one in
-    /// the selected slot: a new clip if it's empty, an overdub if it has one.
+    /// Record pressed (button or F9): finish the recording in progress, or start one.
+    /// MIDI tracks record into the selected slot: a new clip if it's empty, an overdub
+    /// if it has one. Audio tracks record the input into the selected slot if it's
+    /// empty, else the track's first empty slot.
     pub(super) fn toggle_record(&mut self) {
         if RecordState::unpack(self.shared.record_state.load(Ordering::Relaxed)).is_some() {
             self.shared.send(Command::StopRecording);
             return;
         }
+        let first_empty = |t: &crate::track::TrackUi| t.clips.iter().position(Option::is_none);
         // The selected slot, or else the first empty slot on the current track.
-        let target = self.selected_slot().or_else(|| {
-            let t = &self.tracks[self.current];
-            t.clips
-                .iter()
-                .position(Option::is_none)
-                .map(|s| (self.current, s))
-        });
+        let target = match self.selected_slot() {
+            Some((i, scene)) if self.tracks[i].audio && self.tracks[i].clips[scene].is_some() => {
+                first_empty(&self.tracks[i]).map(|s| (i, s))
+            }
+            Some(sel) => Some(sel),
+            None => first_empty(&self.tracks[self.current]).map(|s| (self.current, s)),
+        };
         let Some((i, scene)) = target else {
             self.clip_message =
                 Some("No empty slot on this track: pick one to record into.".into());
             return;
+        };
+        let per_bar = self.transport.beats_per_bar();
+        let bars = self.transport.rec_bars;
+        self.takes += 1;
+        let name = format!("Take {}", self.takes);
+        let (buffer, overdub) = if self.tracks[i].audio {
+            let Some(sr) = self.sample_rate() else {
+                self.clip_message = Some("Pick an audio output first.".into());
+                return;
+            };
+            // Room for the whole take: a fixed length (with some to spare, for the
+            // recording offset and tempo changes), or a couple of minutes.
+            let seconds = bars.map_or(FREE_RECORD_SECONDS, |b| {
+                (b * per_bar) as f64 * 60.0 / self.transport.bpm() * 1.25 + 1.0
+            });
+            let mut clip = AudioClip::for_recording(name, seconds, sr);
+            if let Some(b) = bars {
+                clip.length = (b * per_bar) as f64;
+            }
+            // The UI keeps a copy that shares the samples, so it can draw them.
+            self.tracks[i].clips[scene] = Some(Clip::Audio(clip.clone()));
+            (Clip::Audio(clip), false)
+        } else {
+            match &self.tracks[i].clips[scene] {
+                Some(Clip::Midi(clip)) => (Clip::Midi(clip.for_overdub()), true),
+                Some(Clip::Audio(_)) => {
+                    self.clip_message =
+                        Some("That slot holds audio: pick an empty slot to record into.".into());
+                    return;
+                }
+                None => {
+                    // The UI's copy: the same empty clip, at the same length the engine
+                    // will use. (A fresh buffer for the engine: cloning wouldn't keep
+                    // the reserved room.)
+                    let mut copy = MidiClip::for_recording(name.clone());
+                    if let Some(b) = bars {
+                        copy.length = (b * per_bar) as f64;
+                    }
+                    self.tracks[i].clips[scene] = Some(Clip::Midi(copy));
+                    (Clip::Midi(MidiClip::for_recording(name)), false)
+                }
+            }
         };
         // Live notes go to the selected track, so that's the one that must record.
         if i != self.current {
@@ -312,24 +360,6 @@ impl DawApp {
         let slot = self.tracks[i].slot;
         self.selected_clip = Some((slot, scene));
         self.clip_message = None;
-        let per_bar = self.transport.beats_per_bar();
-        let bars = self.transport.rec_bars;
-        let (buffer, overdub) = match &self.tracks[i].clips[scene] {
-            Some(clip) => (clip.for_overdub(), true),
-            None => {
-                self.takes += 1;
-                let name = format!("Take {}", self.takes);
-                // The UI's copy: the same empty clip, at the same length the engine
-                // will use. (A fresh buffer for the engine: cloning wouldn't keep the
-                // reserved room.)
-                let mut copy = MidiClip::for_recording(name.clone());
-                if let Some(b) = bars {
-                    copy.length = (b * per_bar) as f64;
-                }
-                self.tracks[i].clips[scene] = Some(copy);
-                (MidiClip::for_recording(name), false)
-            }
-        };
         self.shared.send(Command::Record {
             track: slot,
             slot: scene,
@@ -355,7 +385,7 @@ impl DawApp {
             }
             match ev {
                 RecordEvent::Note { note, .. } => {
-                    if let Some(clip) = t.clips[scene].as_mut() {
+                    if let Some(Clip::Midi(clip)) = t.clips[scene].as_mut() {
                         clip.add_note(note);
                     }
                 }
@@ -366,8 +396,10 @@ impl DawApp {
                     ..
                 } => {
                     if let Some(clip) = t.clips[scene].as_mut() {
-                        clip.length = length;
-                        clip.tidy(); // same tidying the engine did
+                        clip.set_length(length);
+                        if let Clip::Midi(midi) = clip {
+                            midi.tidy(); // same tidying the engine did
+                        }
                     }
                 }
             }
@@ -383,11 +415,17 @@ impl DawApp {
                 if let Some(c) = clip
                     && c.is_open()
                 {
-                    if c.notes().is_empty() {
+                    let empty = match c {
+                        Clip::Midi(m) => m.notes().is_empty(),
+                        Clip::Audio(a) => a.data.is_empty(),
+                    };
+                    if empty {
                         *clip = None;
                     } else {
-                        c.length = c.shown_length(per_bar);
-                        c.tidy();
+                        c.set_length(c.shown_length(per_bar));
+                        if let Clip::Midi(m) = c {
+                            m.tidy();
+                        }
                     }
                 }
             }
@@ -401,19 +439,41 @@ impl DawApp {
         Some((i, scene))
     }
 
-    fn load_midi_into_selected(&mut self, path: PathBuf) {
+    /// Load a .mid (MIDI clip) or .wav (audio clip) into the selected slot.
+    fn load_file_into_selected(&mut self, path: PathBuf) {
         let Some((i, scene)) = self.selected_slot() else {
             self.clip_message = Some("Click an empty clip slot first.".into());
             return;
         };
         let name = path
             .file_stem()
-            .map_or("MIDI".into(), |s| s.to_string_lossy().into_owned());
-        let result = std::fs::read(&path)
-            .map_err(|e| format!("Couldn't read {}: {e}", path.display()))
-            .and_then(|bytes| {
-                MidiClip::from_midi_file(&name, &bytes, self.transport.beats_per_bar())
-            });
+            .map_or("Clip".into(), |s| s.to_string_lossy().into_owned());
+        let per_bar = self.transport.beats_per_bar();
+        let is_wav = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+        let result = if is_wav {
+            match self.sample_rate() {
+                None => Err("Pick an audio output first.".to_string()),
+                Some(sr) => engine::wav::read_mono(&path, sr as u32).map(|wav| {
+                    // Taken to be at the current tempo: it plays at its own speed now,
+                    // and follows any tempo change from here.
+                    let bpm = self.transport.bpm();
+                    Clip::Audio(AudioClip::from_samples(
+                        name,
+                        &wav.samples,
+                        sr,
+                        bpm,
+                        per_bar,
+                    ))
+                }),
+            }
+        } else {
+            std::fs::read(&path)
+                .map_err(|e| format!("Couldn't read {}: {e}", path.display()))
+                .and_then(|bytes| MidiClip::from_midi_file(&name, &bytes, per_bar))
+                .map(Clip::Midi)
+        };
         match result {
             Ok(clip) => {
                 self.clip_message = None;
@@ -439,7 +499,7 @@ impl DawApp {
         });
         if let Some(path) = dropped {
             self.midi_path = path.display().to_string();
-            self.load_midi_into_selected(path);
+            self.load_file_into_selected(path);
         }
 
         let Some((i, scene)) = self.selected_slot() else {
@@ -455,58 +515,59 @@ impl DawApp {
                     ui.menu_button("Add example ▾", |ui| {
                         for clip in engine::clip::examples() {
                             if ui.button(&clip.name).clicked() {
-                                self.tracks[i].set_clip(scene, Some(clip), &self.shared);
+                                self.tracks[i].set_clip(scene, Some(clip.into()), &self.shared);
                                 ui.close();
                             }
                         }
                     });
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.midi_path)
-                            .hint_text("path/to/riff.mid")
+                            .hint_text("path/to/riff.mid or loop.wav")
                             .desired_width(200.0),
                     );
                     let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Load MIDI").clicked() || enter)
-                        && !self.midi_path.trim().is_empty()
-                    {
+                    if (ui.button("Load").clicked() || enter) && !self.midi_path.trim().is_empty() {
                         let path = PathBuf::from(self.midi_path.trim());
-                        self.load_midi_into_selected(path);
+                        self.load_file_into_selected(path);
                     }
                     ui.weak("or drop a .mid file on the window");
                 }
-                Some(clip) if clip.is_open() => {
+                Some(Clip::Midi(clip)) if clip.is_open() => {
                     ui.colored_label(
                         RECORDING,
                         format!("● Recording “{}”: {} notes", clip.name, clip.notes().len()),
                     );
                 }
-                Some(clip) => {
+                Some(Clip::Audio(clip)) => {
+                    let data = &clip.data;
+                    let seconds = data.len() as f64 / data.sample_rate() as f64;
+                    if clip.is_open() {
+                        ui.colored_label(
+                            RECORDING,
+                            format!("● Recording “{}”: {seconds:.1} s", clip.name),
+                        );
+                    } else {
+                        ui.label(format!(
+                            "“{}”, {seconds:.1} s of audio at {:.1} BPM",
+                            clip.name,
+                            data.bpm()
+                        ));
+                        self.length_and_delete(ui, i, scene, &Clip::Audio(clip.clone()));
+                    }
+                }
+                Some(Clip::Midi(clip)) => {
                     ui.label(format!("“{}”, {} notes", clip.name, clip.notes().len()));
                     ui.menu_button("Quantize ▾", |ui| {
                         ui.weak("Snap note starts to:");
                         for (grid, name) in GRID {
                             if ui.button(name).clicked() {
                                 let snapped = clip.quantized(grid);
-                                self.tracks[i].set_clip(scene, Some(snapped), &self.shared);
+                                self.tracks[i].set_clip(scene, Some(snapped.into()), &self.shared);
                                 ui.close();
                             }
                         }
                     });
-                    let bar = self.transport.beats_per_bar().max(1) as f64;
-                    let mut bars = (clip.length / bar).round().max(1.0) as u32;
-                    let resp = ui.add(
-                        egui::DragValue::new(&mut bars)
-                            .range(1..=64)
-                            .prefix("Length: ")
-                            .suffix(" bars"),
-                    );
-                    if resp.changed() {
-                        let longer = clip.with_length(bars as f64 * bar);
-                        self.tracks[i].set_clip(scene, Some(longer), &self.shared);
-                    }
-                    if ui.button("Delete").clicked() {
-                        self.tracks[i].set_clip(scene, None, &self.shared);
-                    }
+                    self.length_and_delete(ui, i, scene, &Clip::Midi(clip));
                 }
             }
         });
@@ -517,8 +578,85 @@ impl DawApp {
             let state = ClipState::unpack(self.shared.clip_states[slot].load(Ordering::Relaxed));
             let playhead =
                 (state.playing == Some(scene)).then(|| self.shared.clip_positions[slot].get());
-            note_preview(ui, clip, self.transport.beats_per_bar(), playhead);
+            let per_bar = self.transport.beats_per_bar();
+            match clip {
+                Clip::Midi(c) => note_preview(ui, c, per_bar, playhead),
+                Clip::Audio(c) => wave_preview(ui, c, per_bar, playhead),
+            }
         }
+    }
+
+    /// The clip panel's length box and Delete button.
+    fn length_and_delete(&mut self, ui: &mut egui::Ui, i: usize, scene: usize, clip: &Clip) {
+        let bar = self.transport.beats_per_bar().max(1) as f64;
+        let mut bars = (clip.length() / bar).round().max(1.0) as u32;
+        let resp = ui.add(
+            egui::DragValue::new(&mut bars)
+                .range(1..=64)
+                .prefix("Length: ")
+                .suffix(" bars"),
+        );
+        if resp.changed() {
+            let length = bars as f64 * bar;
+            let resized = match clip {
+                Clip::Midi(c) => Clip::Midi(c.with_length(length)),
+                Clip::Audio(c) => Clip::Audio(AudioClip {
+                    length,
+                    ..c.clone()
+                }),
+            };
+            self.tracks[i].set_clip(scene, Some(resized), &self.shared);
+        }
+        if ui.button("Delete").clicked() {
+            self.tracks[i].set_clip(scene, None, &self.shared);
+        }
+    }
+}
+
+/// Bar lines across a preview of `length` beats.
+fn bar_lines(ui: &egui::Ui, painter: &egui::Painter, rect: egui::Rect, length: f64, per_bar: u32) {
+    let colour = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    let mut beat = 0.0;
+    while beat < length {
+        let x = rect.left() + (beat / length) as f32 * rect.width();
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, colour));
+        beat += per_bar.max(1) as f64;
+    }
+}
+
+/// An audio clip's waveform (loudness over time) with bar lines and the playhead.
+fn wave_preview(ui: &mut egui::Ui, clip: &AudioClip, beats_per_bar: u32, playhead: Option<f64>) {
+    let width = ui.available_width().clamp(200.0, 900.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 80.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+    let data = &clip.data;
+    let per_beat = data.samples_per_beat();
+    let bar = beats_per_bar.max(1) as f64;
+    // While recording, show what's there so far plus room to the next bar.
+    let length = if clip.is_open() {
+        let so_far = data.len() as f64 / per_beat;
+        ((so_far / bar).floor() + 1.0) * bar
+    } else {
+        clip.length
+    };
+    bar_lines(ui, &painter, rect, length, beats_per_bar);
+    let columns = rect.width() as usize;
+    let samples = (length * per_beat) as usize;
+    let peaks = data.peaks(samples, columns.max(1));
+    let mid = rect.center().y;
+    let colour = Color32::from_rgb(230, 170, 100);
+    for (x, &p) in peaks.iter().enumerate() {
+        let h = (p.min(1.0) * rect.height() * 0.5).max(0.5);
+        let x = rect.left() + x as f32 + 0.5;
+        painter.vline(x, (mid - h)..=(mid + h), Stroke::new(1.0, colour));
+    }
+    if let Some(beat) = playhead {
+        let x = rect.left() + (beat / length) as f32 * rect.width();
+        painter.vline(x, rect.y_range(), Stroke::new(1.5, PLAYING));
+    }
+    if playhead.is_some() || clip.is_open() {
+        ui.ctx().request_repaint();
     }
 }
 

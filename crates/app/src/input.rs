@@ -1,6 +1,6 @@
 //! The "Input" row: picks where an instrument's audio input comes from (a mic, or a
 //! WAV file played in a loop), shows a level meter, and hands the source to the audio
-//! thread. Only instruments that use input (the vocoder) listen to it.
+//! thread. Instruments that use input (the vocoder) and audio tracks listen to it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -31,6 +31,8 @@ pub struct InputPanel {
     error: Option<String>,
     /// Meter level shown (peak, falling back slowly).
     level: f32,
+    /// How late the input arrives, for lining up audio recordings (ms).
+    latency_ms: f32,
 }
 
 impl InputPanel {
@@ -44,6 +46,7 @@ impl InputPanel {
             info: None,
             error: None,
             level: 0.0,
+            latency_ms: 0.0,
         }
     }
 
@@ -65,6 +68,7 @@ impl InputPanel {
             (Choice::File(path), Some(sr)) => self.load_file(&path.clone(), sr),
         };
         shared.send(Command::SetInput(source));
+        shared.send(Command::SetInputLatency(self.latency_ms));
     }
 
     fn start_mic(&mut self, id: String, sr: f32) -> Option<InputSource> {
@@ -127,7 +131,7 @@ impl InputPanel {
         ui: &mut egui::Ui,
         shared: &HostShared,
         sample_rate: Option<f32>,
-        needed: bool,
+        needed: Option<&str>,
     ) {
         // A .wav dropped anywhere on the window becomes the input.
         let dropped = ui.ctx().input(|i| {
@@ -220,6 +224,25 @@ impl InputPanel {
                     ui.weak(info);
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label("Recording offset:");
+                let drag = egui::DragValue::new(&mut self.latency_ms)
+                    .range(0.0..=500.0)
+                    .speed(0.5)
+                    .max_decimals(1)
+                    .suffix(" ms");
+                if ui
+                    .add(drag)
+                    .on_hover_text(
+                        "Audio reaches the computer a little late. If your recordings \
+                         sound behind the beat, raise this until they line up (your \
+                         interface's input + output latency is a good start).",
+                    )
+                    .changed()
+                {
+                    shared.send(Command::SetInputLatency(self.latency_ms));
+                }
+            });
             let glitches = shared.input_glitches.load(Ordering::Relaxed)
                 + self
                     .stream
@@ -244,11 +267,10 @@ impl InputPanel {
         if let Some(err) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, err);
         }
-        if needed && self.choice == Choice::Off {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                "This instrument shapes audio input: pick a mic, or a WAV file to loop.",
-            );
+        if let Some(why) = needed
+            && self.choice == Choice::Off
+        {
+            ui.colored_label(ui.visuals().warn_fg_color, why);
         }
     }
 }

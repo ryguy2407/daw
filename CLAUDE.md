@@ -66,7 +66,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (milestone 5 in progress: Session View)
 Milestone 5 plan: (1) transport + metronome ✅ (2) multiple tracks, each with its own instrument ✅
 (3) MIDI clips + clip grid, quantised launch (next bar), scenes ✅ (4) record MIDI into clips (count-in,
-overdub) ✅ (5) audio clips (record input into slots) (6) grid controllers (Launchpad / APC Mini).
+overdub) ✅ (5) audio clips (record input into slots) ✅ (6) grid controllers (Launchpad / APC Mini).
 
 - `dsp`: `SineOsc`, `BlepOsc` (PolyBLEP saw/square), `Adsr` (smoothstep S-curve attack — a linear attack's corner
   at the top ticked audibly; exp decay/release timed to -60 dB; every stage starts from the current level),
@@ -108,6 +108,16 @@ overdub) ✅ (5) audio clips (record input into slots) (6) grid controllers (Lau
   transport Stop finishes (or cancels during count-in → slot emptied). Notes + `Ended{length}` go to the UI on
   `HostShared.recorded` so its copy matches (`clip.tidy()` both sides, in-place, no alloc);
   `record_state` atomic). `MidiClip::quantized(grid)` snaps starts.
+  Slots hold `clip::Clip` = `Midi(MidiClip)` | `Audio(AudioClip)`. `audio_clip`: `AudioData` (mono samples as
+  `Box<[AtomicF32]>` + `len` (Release/Acquire) + sample rate + recorded `bpm`), shared via `Arc` by UI and
+  engine: UI allocates it (`AudioClip::for_recording(name, seconds, sr)`: fixed length gets what it needs,
+  Free gets `FREE_RECORD_SECONDS` = 120), audio thread writes, UI draws `peaks()`. Playback follows song
+  position ("Re-Pitch": tempo change = speed + pitch change), linear interpolation, 2 ms `FADE_SECONDS`
+  at loop ends; `ClipPlayer::render_audio` crossfades switches / fades out stops (`Fade`, even with the
+  transport stopped) and mutes a slot being recorded until its end (no echo), so the take loops on with
+  no gap. `record::AudioTake` writes input from `start`, skipping `SetInputLatency(ms)` samples and running
+  that much past the end. Tracks with no instrument are audio tracks; `SetTrackMonitor` adds input to a
+  track. Garbage `Clip(Box<Clip>)` (dropping the last `Arc` happens on the UI thread).
   `transport::Transport` (tempo, beats/bar, play from top/stop; counts whole samples
   since the last tempo change and announces beats strictly in order via `advance(frames, on_beat(offset, n))`,
   so beats are sample-accurate and never drift/skip/double) + `Metronome`, owned by the Host (runs even with no
@@ -145,7 +155,10 @@ overdub) ✅ (5) audio clips (record input into slots) (6) grid controllers (Lau
   selected slot, length in bars, delete, piano-roll preview with playhead), `transport.rs` also has the launch
   quantise picker,
   ● Rec (F9) + record length (Free/1/2/4/8 bars) + count-in, shows "Count-in n" during it; the grid shows the
-  recording slot red (flashing while waiting); clip panel has Quantize (1/4..1/32);
+  recording slot red (flashing while waiting); clip panel has Quantize (1/4..1/32); `TrackUi.audio` (instrument
+  picker's "Audio track": no instrument, Monitor toggle, `send_settings`) — Rec on an audio track records the
+  input into the selected empty slot (else first empty); audio clips orange, `wave_preview`; Load takes .mid or
+  .wav; input panel has "Recording offset" (ms);
   `toggle_record` picks the selected slot (or the track's first empty), `apply_recorded` mirrors engine notes, `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
@@ -155,7 +168,9 @@ overdub) ✅ (5) audio clips (record input into slots) (6) grid controllers (Lau
   `input.rs`, padded to full length; demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
   timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
   "ends silent" check), `render session [--bpm --metronome]` (`session.rs`: 4 tracks of example
-  clips, 3 scenes launched just before bar lines, stop all), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
+  clips, 3 scenes launched just before bar lines, stop all), `render audio-loop --input v.wav` (`audio_loop.rs`:
+  records 2 bars of input into an audio clip over the Bass clip, checks the take equals the input sample for
+  sample, loops it 3x), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
   lands within half a sample of its beat), `render demo-midi --out x.mid`, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
   with known pitches, plus `v.mid` chords; `voice.rs`), `render list`,
   `render check file.wav`; writes 32-bit float

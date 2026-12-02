@@ -72,6 +72,10 @@ impl TransportPanel {
         self.beats_per_bar
     }
 
+    pub fn bpm(&self) -> f64 {
+        self.bpm
+    }
+
     fn toggle_play(shared: &HostShared) {
         if shared.playing.load(Ordering::Relaxed) {
             shared.send(Command::Stop);

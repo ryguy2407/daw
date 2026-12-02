@@ -102,7 +102,7 @@ beat 1). The lights show the current beat.
 The grid has a column per track and a row per **scene**:
 
 - Click an empty slot, then **Add example** (Bass, Chords, Arpeggio, Melody; they fit together)
-  or **Load MIDI** (or drop a `.mid` file on the window) to put a clip there.
+  or **Load** a `.mid` / `.wav` file (or drop a `.mid` file on the window) to put a clip there.
 - Click a clip to launch it. It starts on the next bar (change this with **Launch:** in the top bar)
   and loops. Green = playing, flashing = about to start.
 - **■** under a track stops it; a scene's **▶** launches that whole row; **■ All** stops everything.
@@ -114,7 +114,17 @@ again to finish: the clip ends on the next bar line and loops straight away. Pic
 have it stop by itself. Recording into a clip that has notes adds to it (overdub) as it loops.
 Use **Quantize** in the clip panel to tighten the timing.
 
-Try it in WSL without hearing it: `render session --metronome --out renders/session.wav`.
+**Audio clips:** set a track's instrument to **Audio track**, pick your mic or interface under
+**Setup → Input**, select a slot and press **● Rec**. Count-in, Free/fixed length and the bar-line
+ending work as for MIDI; the take loops straight on (orange clips are audio). **Monitor** on the
+audio track lets you hear yourself through the app (leave it off if your interface monitors
+directly). If takes sound late against the beat, raise **Recording offset** under Input. You can
+also **Load** (or type the path of) a `.wav` into an empty slot. Audio clips follow the tempo like a
+record: faster tempo = faster and higher.
+
+Try it in WSL without hearing it: `render session --metronome --out renders/session.wav`, and
+`render audio-loop --input renders/voice.wav --out renders/audio-loop.wav` (records two bars of
+the test voice over a bass line, then loops them).
 
 ## Tracks
 

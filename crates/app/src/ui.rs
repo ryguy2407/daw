@@ -126,6 +126,9 @@ impl DawApp {
                 // settings again.
                 self.input.apply(&self.shared, Some(out.sample_rate));
                 self.transport.apply(&self.shared);
+                for t in &self.tracks {
+                    t.send_settings(&self.shared);
+                }
                 self.output = Some(out);
                 self.error = None;
             }
@@ -282,7 +285,13 @@ impl DawApp {
         }
 
         let sample_rate = self.output.as_ref().map(|o| o.sample_rate);
-        let needs_input = self.tracks.iter().any(|t| t.instrument.uses_input);
+        let needs_input = if self.tracks.iter().any(|t| t.audio) {
+            Some("Audio tracks record the input: pick a mic / interface input.")
+        } else if self.tracks.iter().any(|t| t.instrument.uses_input) {
+            Some("This instrument shapes audio input: pick a mic, or a WAV file to loop.")
+        } else {
+            None
+        };
         self.input.ui(ui, &self.shared, sample_rate, needs_input);
     }
 

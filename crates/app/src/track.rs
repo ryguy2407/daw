@@ -1,10 +1,11 @@
-//! One track in the UI: its instrument, preset and knob values, volume and mute.
+//! One track in the UI: its instrument, preset and knob values, volume and mute. An
+//! *audio track* has no instrument: it records and plays audio clips.
 //!
 //! The UI keeps its own copy of every value; the audio thread's track is only ever
 //! changed by sending commands (tagged with the track's engine `slot`).
 
 use eframe::egui;
-use engine::{Command, Host, HostShared, MidiClip};
+use engine::{Clip, Command, Host, HostShared};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::knob::knob;
@@ -38,8 +39,13 @@ pub struct TrackUi {
     preset_messages: Vec<String>,
     /// Some(name) while the "save as" box is open.
     save_name: Option<String>,
-    /// The clips in this track's slots (the UI's copy; the engine has its own).
-    pub clips: Vec<Option<MidiClip>>,
+    /// The clips in this track's slots (the UI's copy; the engine has its own, though
+    /// audio clips share their samples).
+    pub clips: Vec<Option<Clip>>,
+    /// An audio track: no instrument; ● Rec records the audio input.
+    pub audio: bool,
+    /// Hear the input through this track (audio tracks).
+    pub monitor: bool,
     pub volume_db: f32,
     pub muted: bool,
     /// Meter level shown (peak, falling back slowly).
@@ -58,6 +64,8 @@ impl TrackUi {
             preset_messages: Vec::new(),
             save_name: None,
             clips: vec![None; SCENES],
+            audio: false,
+            monitor: false,
             volume_db: 0.0,
             muted: false,
             level: 0.0,
@@ -69,7 +77,11 @@ impl TrackUi {
 
     /// Short name for the track header.
     pub fn name(&self) -> String {
-        format!("{} {}", self.slot + 1, self.instrument.name)
+        if self.audio {
+            format!("{} Audio", self.slot + 1)
+        } else {
+            format!("{} {}", self.slot + 1, self.instrument.name)
+        }
     }
 
     pub fn gain(&self) -> f32 {
@@ -83,7 +95,7 @@ impl TrackUi {
     /// Put this track (instrument with its values, volume, mute) on a fresh host,
     /// before it starts running.
     pub fn set_up(&self, host: &mut Host, sample_rate: f32) {
-        host.set_instrument(self.slot, Some(self.build_instrument(sample_rate)));
+        host.set_instrument(self.slot, self.build_instrument(sample_rate));
         host.set_track_volume(self.slot, self.gain());
         host.set_track_mute(self.slot, self.muted);
         for (scene, clip) in self.clips.iter().enumerate() {
@@ -93,8 +105,16 @@ impl TrackUi {
         }
     }
 
+    /// Settings that are sent as commands even to a fresh host.
+    pub fn send_settings(&self, shared: &HostShared) {
+        shared.send(Command::SetTrackMonitor {
+            track: self.slot,
+            on: self.audio && self.monitor,
+        });
+    }
+
     /// Put a clip in one of this track's slots (None = empty it), here and in the engine.
-    pub fn set_clip(&mut self, scene: usize, clip: Option<MidiClip>, shared: &HostShared) {
+    pub fn set_clip(&mut self, scene: usize, clip: Option<Clip>, shared: &HostShared) {
         if scene >= SCENES {
             return;
         }
@@ -110,7 +130,7 @@ impl TrackUi {
     pub fn send_instrument(&self, shared: &HostShared, sample_rate: f32) {
         shared.send(Command::SetInstrument {
             track: self.slot,
-            instrument: Some(self.build_instrument(sample_rate)),
+            instrument: self.build_instrument(sample_rate),
         });
     }
 
@@ -119,13 +139,17 @@ impl TrackUi {
         self.values = self.params.iter().map(|p| p.default).collect();
     }
 
-    /// A fresh instance of the instrument with the UI's parameter values.
-    fn build_instrument(&self, sample_rate: f32) -> Box<dyn engine::Instrument> {
+    /// A fresh instance of the instrument with the UI's parameter values (None for an
+    /// audio track).
+    fn build_instrument(&self, sample_rate: f32) -> Option<Box<dyn engine::Instrument>> {
+        if self.audio {
+            return None;
+        }
         let mut inst = (self.instrument.create)(sample_rate);
         for (id, &v) in self.values.iter().enumerate() {
             inst.set_param(id, v);
         }
-        inst
+        Some(inst)
     }
 
     fn select_instrument(
@@ -134,6 +158,7 @@ impl TrackUi {
         shared: &HostShared,
         sample_rate: Option<f32>,
     ) {
+        self.audio = false;
         self.instrument = info;
         self.preset = None;
         self.save_name = None;
@@ -298,14 +323,28 @@ impl TrackUi {
     pub fn editor_ui(&mut self, ui: &mut egui::Ui, shared: &HostShared, sample_rate: Option<f32>) {
         let mut new_instrument = None;
         let mut new_preset = None;
+        let mut make_audio = false;
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("Track {}", self.slot + 1));
             ui.label("Instrument:");
+            let shown = if self.audio {
+                "Audio track"
+            } else {
+                self.instrument.name
+            };
             egui::ComboBox::from_id_salt(("instrument", self.slot))
-                .selected_text(self.instrument.name)
+                .selected_text(shown)
                 .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(self.audio, "Audio track")
+                        .on_hover_text("No instrument: record your mic or interface into clips")
+                        .clicked()
+                    {
+                        make_audio = true;
+                    }
+                    ui.separator();
                     for info in INSTRUMENTS {
-                        let selected = std::ptr::eq(info, self.instrument);
+                        let selected = !self.audio && std::ptr::eq(info, self.instrument);
                         if ui
                             .selectable_label(selected, info.name)
                             .on_hover_text(info.description)
@@ -315,6 +354,20 @@ impl TrackUi {
                         }
                     }
                 });
+            if self.audio {
+                if ui
+                    .toggle_value(&mut self.monitor, "Monitor")
+                    .on_hover_text(
+                        "Hear the input through this track. Leave off if your audio \
+                         interface has its own (zero-latency) monitoring, or with a mic \
+                         near speakers (feedback!)",
+                    )
+                    .changed()
+                {
+                    self.send_settings(shared);
+                }
+                return;
+            }
             ui.label("Preset:");
             let current = self
                 .preset
@@ -349,8 +402,26 @@ impl TrackUi {
             let voices = shared.track_voices[self.slot].load(std::sync::atomic::Ordering::Relaxed);
             ui.weak(format!("{voices} voice(s)"));
         });
+        if make_audio && !self.audio {
+            self.audio = true;
+            self.preset = None;
+            self.save_name = None;
+            if sample_rate.is_some() {
+                self.send_instrument(shared, 0.0);
+            }
+            self.send_settings(shared);
+        }
         if let Some(info) = new_instrument {
             self.select_instrument(info, shared, sample_rate);
+            self.send_settings(shared);
+        }
+        if self.audio {
+            ui.weak(
+                "Audio track: pick an input under Setup, select an empty slot and press \
+                 ● Rec. Recordings loop in time; changing the tempo speeds them up or \
+                 slows them down (and changes their pitch), like a record.",
+            );
+            return;
         }
         if let Some(choice) = new_preset {
             self.select_preset(choice, shared);
