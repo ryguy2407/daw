@@ -15,8 +15,12 @@ engine.workspace = true
 rtrb.workspace = true
 instruments.workspace = true
 effects.workspace = true
+project.workspace = true
 cpal.workspace = true
 eframe.workspace = true
 midir.workspace = true
 directories.workspace = true
 assert_no_alloc.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

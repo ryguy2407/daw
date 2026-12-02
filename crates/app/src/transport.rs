@@ -68,6 +68,26 @@ impl TransportPanel {
         shared.send(Command::SetCountIn(self.count_in));
     }
 
+    /// Put these settings into a project being saved.
+    pub fn save_to(&self, p: &mut project::Project) {
+        p.tempo = self.bpm;
+        p.beats_per_bar = self.beats_per_bar;
+        p.metronome = self.metronome;
+        p.launch_quantize = self.quantize;
+        p.count_in = self.count_in;
+        p.record_bars = self.rec_bars;
+    }
+
+    /// Take the settings from a loaded project (send them with [`apply`](Self::apply)).
+    pub fn load_from(&mut self, p: &project::Project) {
+        self.bpm = p.tempo.clamp(20.0, 999.0);
+        self.beats_per_bar = p.beats_per_bar.clamp(1, 16);
+        self.metronome = p.metronome;
+        self.quantize = p.launch_quantize;
+        self.count_in = p.count_in.min(4);
+        self.rec_bars = p.record_bars;
+    }
+
     pub fn beats_per_bar(&self) -> u32 {
         self.beats_per_bar
     }

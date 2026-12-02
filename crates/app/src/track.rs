@@ -5,7 +5,7 @@
 //! changed by sending commands (tagged with the track's engine `slot`).
 
 use eframe::egui;
-use engine::{Clip, Command, Host, HostShared, MAX_RETURNS};
+use engine::{AudioClip, Clip, Command, Host, HostShared, MAX_RETURNS, MidiClip};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::fx::EffectUi;
@@ -15,7 +15,7 @@ use crate::platform;
 use crate::presets::{self, UserPreset};
 
 /// Which preset is loaded: a built-in one or one saved to disk.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresetChoice {
     Factory(usize),
     User(usize),
@@ -476,6 +476,127 @@ impl TrackUi {
         });
     }
 
+    /// For saving in a project. Clips still being recorded are left out (with a
+    /// message in `warnings`).
+    pub fn to_file(&self, warnings: &mut Vec<String>) -> project::Track {
+        let instrument = (!self.audio).then(|| {
+            let preset = self.preset.and_then(|c| self.preset_name(c));
+            project::Device::new(self.instrument.id, self.params, &self.values, preset)
+        });
+        let mut clips = Vec::new();
+        for (scene, clip) in self.clips.iter().enumerate() {
+            let Some(clip) = clip else { continue };
+            if clip.is_open() {
+                warnings.push(format!(
+                    "Track {} slot {}: still recording, not saved",
+                    self.slot + 1,
+                    scene + 1
+                ));
+                continue;
+            }
+            let clip = match clip {
+                Clip::Midi(m) => project::ClipData::Midi {
+                    name: m.name.clone(),
+                    length: m.length,
+                    notes: m.notes().to_vec(),
+                },
+                Clip::Audio(a) => project::ClipData::Audio {
+                    name: a.name.clone(),
+                    length: a.length,
+                    bpm: a.data.bpm(),
+                    file: String::new(),
+                    data: Some(a.data.clone()),
+                },
+            };
+            clips.push(project::Slot { scene, clip });
+        }
+        project::Track {
+            instrument,
+            monitor: self.monitor,
+            volume_db: self.volume_db,
+            pan: self.pan,
+            mute: self.muted,
+            solo: self.solo,
+            sends_db: self.sends_db.to_vec(),
+            effects: self.effects.iter().map(EffectUi::to_device).collect(),
+            clips,
+        }
+    }
+
+    /// From a loaded project, as engine track `slot`. Problems (an unknown
+    /// instrument or effect) go into `warnings`.
+    pub fn from_file(slot: usize, t: &project::Track, warnings: &mut Vec<String>) -> Self {
+        let mut track = Self::new(slot, &INSTRUMENTS[0]);
+        match &t.instrument {
+            None => track.audio = true,
+            Some(d) => match instruments::find(&d.id) {
+                Some(info) => {
+                    track.instrument = info;
+                    track.reset_values();
+                    track.refresh_user_presets();
+                    track.values = d.values(track.params).0;
+                    track.preset = d.preset.as_deref().and_then(|name| {
+                        let factory = info.presets.iter().position(|p| p.name == name);
+                        let user = || track.user_presets.iter().position(|p| p.name == name);
+                        factory
+                            .map(PresetChoice::Factory)
+                            .or_else(|| user().map(PresetChoice::User))
+                    });
+                }
+                None => warnings.push(format!(
+                    "Track {}: unknown instrument '{}', using {}",
+                    slot + 1,
+                    d.id,
+                    INSTRUMENTS[0].name
+                )),
+            },
+        }
+        track.monitor = t.monitor;
+        track.volume_db = t.volume_db.clamp(MIN_DB, MAX_DB);
+        track.pan = t.pan.clamp(-1.0, 1.0);
+        track.muted = t.mute;
+        track.solo = t.solo;
+        for (send, &db) in track.sends_db.iter_mut().zip(&t.sends_db) {
+            *send = db.clamp(MIN_DB, 0.0);
+        }
+        track.effects = t
+            .effects
+            .iter()
+            .filter_map(|d| EffectUi::from_device(d).map_err(|e| warnings.push(e)).ok())
+            .collect();
+        for s in &t.clips {
+            if s.scene >= SCENES {
+                warnings.push(format!(
+                    "Track {}: a clip beyond slot {SCENES} left out",
+                    slot + 1
+                ));
+                continue;
+            }
+            track.clips[s.scene] = match &s.clip {
+                project::ClipData::Midi {
+                    name,
+                    length,
+                    notes,
+                } => Some(MidiClip::new(name.clone(), *length, notes.clone()).into()),
+                project::ClipData::Audio {
+                    name,
+                    length,
+                    data: Some(data),
+                    ..
+                } => Some(
+                    AudioClip {
+                        name: name.clone(),
+                        data: data.clone(),
+                        length: *length,
+                    }
+                    .into(),
+                ),
+                project::ClipData::Audio { data: None, .. } => None,
+            };
+        }
+        track
+    }
+
     /// Update the meter from the audio thread's peaks (`now` in seconds).
     pub fn read_meter(&mut self, shared: &HostShared, now: f64) {
         self.meter.update(&shared.track_peaks[self.slot], now);
@@ -579,4 +700,81 @@ pub fn pan_box(ui: &mut egui::Ui, pan: &mut f32) -> bool {
         *pan = 0.0;
     }
     r.changed() || r.double_clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fx::EffectUi;
+    use engine::{AudioData, ClipNote};
+
+    #[test]
+    fn a_track_survives_saving_and_loading() {
+        let fm = instruments::find("fm").unwrap();
+        let mut t = TrackUi::new(3, fm);
+        t.values[1] += 0.25;
+        t.preset = Some(PresetChoice::Factory(1));
+        t.volume_db = -4.5;
+        t.pan = 0.3;
+        t.solo = true;
+        t.sends_db = [-10.0, MIN_DB];
+        let mut fx = EffectUi::with_preset(effects::find("delay").unwrap(), "Ping-Pong");
+        fx.enabled = false;
+        t.effects.push(fx);
+        let note = ClipNote {
+            start: 1.0,
+            length: 0.5,
+            note: 64,
+            velocity: 0.7,
+        };
+        t.clips[2] = Some(MidiClip::new("Riff", 8.0, vec![note]).into());
+        let data = AudioData::from_samples(&[0.1, 0.2, 0.3], 48_000.0, 100.0);
+        t.clips[5] = Some(
+            AudioClip {
+                name: "Take 3".into(),
+                data,
+                length: 4.0,
+            }
+            .into(),
+        );
+
+        let mut warnings = Vec::new();
+        let file = t.to_file(&mut warnings);
+        // Through JSON, as on disk (audio data travels separately, in its WAV).
+        let json = serde_json::to_string(&file).unwrap();
+        let mut back: project::Track = serde_json::from_str(&json).unwrap();
+        back.clips[1].clip = file.clips[1].clip.clone();
+        let loaded = TrackUi::from_file(3, &back, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        assert!(std::ptr::eq(loaded.instrument, fm));
+        assert_eq!(loaded.values, t.values);
+        assert_eq!(loaded.preset, Some(PresetChoice::Factory(1)));
+        assert_eq!(
+            (loaded.volume_db, loaded.pan, loaded.solo, loaded.sends_db),
+            (-4.5, 0.3, true, [-10.0, MIN_DB])
+        );
+        assert_eq!(loaded.effects.len(), 1);
+        assert_eq!(loaded.effects[0].to_device(), t.effects[0].to_device());
+        match loaded.clips[2].as_ref().and_then(Clip::as_midi) {
+            Some(m) => assert_eq!((m.length, m.notes()), (8.0, &[note][..])),
+            None => panic!("MIDI clip missing"),
+        }
+        match loaded.clips[5].as_ref().and_then(Clip::as_audio) {
+            Some(a) => assert_eq!(
+                (a.name.as_str(), a.data.len(), a.length),
+                ("Take 3", 3, 4.0)
+            ),
+            None => panic!("audio clip missing"),
+        }
+    }
+
+    #[test]
+    fn an_audio_track_stays_an_audio_track() {
+        let mut t = TrackUi::new(0, &INSTRUMENTS[0]);
+        t.audio = true;
+        t.monitor = true;
+        let loaded = TrackUi::from_file(0, &t.to_file(&mut Vec::new()), &mut Vec::new());
+        assert!(loaded.audio && loaded.monitor);
+    }
 }

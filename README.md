@@ -11,6 +11,7 @@ A personal, Ableton Live–style DAW written in Rust. See `CLAUDE.md` for the de
 | `crates/app` | The `daw` program: egui window + cpal audio output |
 | `crates/render-cli` | The `render` program: offline rendering to WAV + automatic checks |
 | `crates/instruments` | Built-in instruments + registry |
+| `crates/project` | Saving and loading sets (`.dawset` JSON + `Samples/` WAVs) |
 | `crates/effects` | Built-in effects (filter, distortion, bitcrush, delay, reverb) + registry |
 
 ## Linux / WSL (Ubuntu)
@@ -182,6 +183,17 @@ fully wet).
 
 `render effect <id>` plays the demo pattern (or `--input` audio) through an effect, keeps going
 until any echoes or reverb tail have died away, and also writes the dry version to compare.
+
+## Projects
+
+The row at the very top: **New**, **Open** (lists your projects), **Save** (Ctrl+S; asks for a
+name the first time), **Save as…** and **Folder** (shows the projects folder). You can also
+drop a `.dawset` file on the window to open it.
+
+A project is a folder in `Documents/DAW Projects/<name>/`: `<name>.dawset` holds the set as
+readable JSON (tempo, tracks, instruments and their settings, mixer, effects, returns, MIDI
+clips), and `Samples/` holds audio clips as WAV files. Settings are saved by name, so a set
+still opens after an instrument gains a new knob (it gets its default).
 
 ## Presets
 

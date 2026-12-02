@@ -49,6 +49,32 @@ impl ReturnUi {
         all.into_iter().take(MAX_RETURNS).collect()
     }
 
+    pub fn to_file(&self) -> project::Return {
+        project::Return {
+            volume_db: self.volume_db,
+            pan: self.pan,
+            mute: self.muted,
+            effects: self.effects.iter().map(EffectUi::to_device).collect(),
+        }
+    }
+
+    /// From a loaded project; problems (e.g. an unknown effect) go into `warnings`.
+    pub fn from_file(index: usize, r: &project::Return, warnings: &mut Vec<String>) -> Self {
+        let effects = r
+            .effects
+            .iter()
+            .filter_map(|d| EffectUi::from_device(d).map_err(|e| warnings.push(e)).ok())
+            .collect();
+        Self {
+            index,
+            effects,
+            volume_db: r.volume_db,
+            pan: r.pan,
+            muted: r.mute,
+            meter: Meter::default(),
+        }
+    }
+
     /// Its mixer channel in the engine.
     pub fn channel(&self) -> usize {
         return_channel(self.index)

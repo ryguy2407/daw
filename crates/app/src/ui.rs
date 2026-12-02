@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -17,6 +18,7 @@ use crate::track::{self, TrackUi};
 
 mod controller;
 mod session;
+mod set;
 use crate::transport::TransportPanel;
 use crate::{keys, midi};
 
@@ -79,6 +81,14 @@ pub struct DawApp {
     held_keys: HashMap<egui::Key, u8>,
     /// Dev aid (see screenshot.rs).
     screenshot: Screenshot,
+
+    // Project
+    /// Where the set was last saved / opened from (None = never saved).
+    project_path: Option<PathBuf>,
+    /// Result of the last save or open.
+    project_message: Option<String>,
+    /// Some(name being typed) while the "Save as" box is open.
+    save_as: Option<String>,
 }
 
 impl DawApp {
@@ -112,6 +122,9 @@ impl DawApp {
             base_note: 60,
             held_keys: HashMap::new(),
             screenshot: Screenshot::from_env(),
+            project_path: None,
+            project_message: None,
+            save_as: None,
         };
         app.refresh_devices();
         if let Some(d) = app.devices.first().cloned() {
@@ -396,6 +409,8 @@ impl eframe::App for DawApp {
 
         egui::Panel::top("transport").show(ui, |ui| {
             ui.add_space(4.0);
+            self.project_row(ui);
+            ui.separator();
             if self.transport.ui(ui, &self.shared) {
                 self.toggle_record();
             }

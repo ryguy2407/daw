@@ -63,7 +63,11 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
-### Current state (milestone 6 done: mixer and effects; next: milestone 7, projects)
+### Current state (milestone 7 in progress: projects)
+Agreed order (2026-12): milestone 7 (projects: save/load, export), then a **Clip View** editor (piano roll:
+draw/move/resize/delete notes, velocity, loop length; audio clip settings), then the Arrangement View.
+Milestone 7 plan: (1) save/load sets ✅ (2) export a scene to WAV (app) + `render project` (CLI)
+(3) unsaved-changes warning + autosave.
 Milestone 5 (Session View) is done; grid controllers are untested on hardware so far.
 Milestone 6 plan: (1) stereo mixer: pan, solo, master ✅ (2) `Effect` trait + per-track effect chain +
 filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync for delay and filter LFO ✅ (4) sends/returns (2 return tracks) ✅
@@ -159,6 +163,16 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   4 bars). Delay/line reads wrap with comparisons, not `%` (halved reverb CPU). Tests: presets valid, finite at
   any block size, silence in → a whole quiet second within 40 s; delay echo timing/feedback/ping-pong; reverb
   RT60, density, width.
+- `project`: `Project` (serde, `#[serde(default)]` everywhere so old sets load; `FORMAT_VERSION` 1; tempo,
+  beats/bar, metronome, launch quantize, count-in, record bars, master dB, `tracks: Vec<Track>` (instrument:
+  `Option<Device>` (None = audio track), monitor, volume/pan/mute/solo, sends_db, effects, `clips: Vec<Slot{scene,
+  clip}>`), `returns`), `Device{id, preset name, params key→value, enabled}` (`Device::new(id, defs, values,
+  preset)`, `values(defs)` clamps + defaults + unknown keys), `ClipData` (`Midi{name,length,notes}` |
+  `Audio{name,length,bpm,file, #[serde(skip)] data}`). A project = folder `projects_dir()` (Documents/DAW
+  Projects, else data dir) `/<name>/<name>.dawset` + `Samples/trackN-sceneM.wav` (mono float). `save` writes
+  WAVs, deletes stale `track*.wav`, writes JSON to `.tmp` then renames; `load` reads WAVs (missing → warning,
+  clip left out); `list()`, `path_for(name)`, `clean_name`, `name_of`. engine: `ClipNote`/`Quantize` derive serde;
+  `wav::write` (moved from render-cli).
 - `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
   New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
   2 detuned osc → SVF with filter env → amp ADSR; voice steal = retrigger in place (phase/filter/level continuous).
@@ -209,7 +223,12 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   when changed, all off + leave programmer mode on drop) with `ui/controller.rs` (Setup row, auto-connects the
   first one found; keyboard auto-connect skips controllers; pad = launch / empty pad = stop track; APC faders →
   volume via `fader_db`; `update_lights` each frame: first 8 tracks × 8 scenes);
-  `toggle_record` picks the selected slot (or the track's first empty), `apply_recorded` mirrors engine notes, `screenshot.rs`
+  `toggle_record` picks the selected slot (or the track's first empty), `apply_recorded` mirrors engine notes, `ui/set.rs` (Project row above the transport: name, New, Open ▾ (`project::list`),
+  Save (Ctrl+S), Save as… (name box, warns on overwrite), Folder, message; drop a .dawset to open; `to_project`
+  via `TrackUi::to_file/from_file`, `EffectUi::to_device/from_device`, `ReturnUi::to_file/from_file`,
+  `TransportPanel::save_to/load_from`; open/new = `replace_set` → `restart_engine` (reopens the device, so
+  `set_up` builds a fresh Host); recordings in progress aren't saved; `takes` continues from "Take n"),
+  `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.

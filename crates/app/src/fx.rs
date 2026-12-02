@@ -39,6 +39,31 @@ impl EffectUi {
         fx
     }
 
+    /// For saving in a project.
+    pub fn to_device(&self) -> project::Device {
+        let preset = self.preset.map(|p| self.info.presets[p].name);
+        project::Device {
+            enabled: self.enabled,
+            ..project::Device::new(self.info.id, self.info.params, &self.values, preset)
+        }
+    }
+
+    /// From a loaded project. Errors if the effect doesn't exist (any more).
+    pub fn from_device(d: &project::Device) -> Result<Self, String> {
+        let info =
+            effects::find(&d.id).ok_or_else(|| format!("Unknown effect '{}' left out", d.id))?;
+        let (values, _) = d.values(info.params);
+        Ok(Self {
+            info,
+            values,
+            enabled: d.enabled,
+            preset: d
+                .preset
+                .as_deref()
+                .and_then(|name| info.presets.iter().position(|p| p.name == name)),
+        })
+    }
+
     /// A new instance with these settings, to hand to the engine.
     pub fn build(&self, sample_rate: f32) -> Box<dyn Effect> {
         let mut fx = (self.info.create)(sample_rate);
