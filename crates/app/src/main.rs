@@ -32,6 +32,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "DAW",
         options,
-        Box::new(|cc| Ok(Box::new(ui::DawApp::new(&cc.egui_ctx)))),
+        Box::new(|cc| {
+            // Always dark, whatever the OS is set to (egui follows the system theme by
+            // default). The grid's colours are designed for a dark background.
+            cc.egui_ctx.set_theme(eframe::egui::Theme::Dark);
+            Ok(Box::new(ui::DawApp::new(&cc.egui_ctx)))
+        }),
     )
 }
