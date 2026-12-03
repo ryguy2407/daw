@@ -11,6 +11,7 @@ mod platform;
 mod presets;
 mod returns;
 mod screenshot;
+mod theme;
 mod track;
 mod transport;
 mod ui;
@@ -35,9 +36,9 @@ fn main() -> eframe::Result {
         "DAW",
         options,
         Box::new(|cc| {
-            // Always dark, whatever the OS is set to (egui follows the system theme by
-            // default). The grid's colours are designed for a dark background.
-            cc.egui_ctx.set_theme(eframe::egui::Theme::Dark);
+            // Always our dark theme, whatever the OS is set to (egui follows the
+            // system theme by default). The grid's colours are designed for it.
+            theme::apply(&cc.egui_ctx);
             Ok(Box::new(ui::DawApp::new(&cc.egui_ctx)))
         }),
     )

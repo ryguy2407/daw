@@ -13,22 +13,23 @@ use engine::{AudioClip, Clip, ClipState, Command, MAX_TRACKS, MidiClip, RecordEv
 
 use super::DawApp;
 use crate::returns;
+use crate::theme;
 use crate::track::{self, SCENES};
 
 /// Sizes, kept the same in every column so the rows line up.
 pub(super) const TRACK_WIDTH: f32 = 130.0;
 const SCENE_WIDTH: f32 = 70.0;
 const HEADER_H: f32 = 20.0;
+/// Track on/off and solo buttons.
+const MIXER_BUTTON: egui::Vec2 = vec2(30.0, 20.0);
 const CELL_H: f32 = 22.0;
 
 pub(super) const PLAYING: Color32 = Color32::from_rgb(70, 170, 90);
 const PLAYING_DIM: Color32 = Color32::from_rgb(40, 95, 55);
 pub(super) const CLIP: Color32 = Color32::from_rgb(70, 95, 140);
 pub(super) const AUDIO_CLIP: Color32 = Color32::from_rgb(150, 100, 50);
-const RECORDING: Color32 = Color32::from_rgb(200, 50, 50);
+const RECORDING: Color32 = theme::RECORD;
 const RECORDING_DIM: Color32 = Color32::from_rgb(110, 35, 35);
-/// Return track columns, a little different from tracks.
-const RETURN_BG: Color32 = Color32::from_rgb(38, 36, 48);
 
 /// Quantize choices in the clip panel: (grid in beats, label).
 const GRID: [(f64, &str); 4] = [(1.0, "1/4"), (0.5, "1/8"), (0.25, "1/16"), (0.125, "1/32")];
@@ -88,7 +89,7 @@ fn clip_cell(ui: &mut egui::Ui, cell: Cell, flash: bool) -> egui::Response {
         painter.rect_stroke(
             rect,
             3.0,
-            Stroke::new(2.0, visuals.selection.stroke.color),
+            Stroke::new(2.0, theme::SELECTED_OUTLINE),
             StrokeKind::Inside,
         );
     } else if response.hovered() {
@@ -127,7 +128,7 @@ impl DawApp {
                     let position = self.shared.clip_positions[t.slot].get();
                     let selected = i == self.current;
                     let frame = egui::Frame::group(ui.style()).fill(if selected {
-                        ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+                        theme::SELECTED_SURFACE
                     } else {
                         ui.visuals().faint_bg_color
                     });
@@ -200,20 +201,28 @@ impl DawApp {
                                 }
                             });
                             ui.horizontal(|ui| {
-                                if ui
-                                    .toggle_value(&mut t.muted, "Mute")
-                                    .on_hover_text("Silence this track")
-                                    .changed()
+                                // Live's track activator: yellow = on, grey = muted.
+                                let mut on = !t.muted;
+                                if theme::toggle(
+                                    ui,
+                                    &mut on,
+                                    &(t.slot + 1).to_string(),
+                                    theme::TRACK_ON,
+                                    MIXER_BUTTON,
+                                )
+                                .on_hover_text("Track on/off (off = muted)")
+                                .changed()
                                 {
+                                    t.muted = !on;
                                     self.shared.send(Command::SetTrackMute {
                                         track: t.slot,
                                         muted: t.muted,
                                     });
                                 }
-                                if ui
-                                    .toggle_value(&mut t.solo, "Solo")
+                                if theme::toggle(ui, &mut t.solo, "S", theme::SOLO, MIXER_BUTTON)
                                     .on_hover_text(
-                                        "Hear only soloed tracks (Ctrl-click: solo only this one)",
+                                        "Solo: hear only soloed tracks \
+                                         (Ctrl-click: solo only this one)",
                                     )
                                     .changed()
                                 {
@@ -241,9 +250,9 @@ impl DawApp {
                     r.read_meter(&self.shared, now);
                     let selected = self.editing_return == Some(k);
                     let frame = egui::Frame::group(ui.style()).fill(if selected {
-                        ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+                        theme::SELECTED_SURFACE
                     } else {
-                        RETURN_BG
+                        theme::RETURN_SURFACE
                     });
                     frame.show(ui, |ui| {
                         ui.set_width(TRACK_WIDTH);
@@ -276,11 +285,18 @@ impl DawApp {
                                     });
                                 }
                             });
-                            if ui
-                                .toggle_value(&mut r.muted, "Mute")
-                                .on_hover_text("Silence this return")
-                                .changed()
+                            let mut on = !r.muted;
+                            if theme::toggle(
+                                ui,
+                                &mut on,
+                                &returns::letter(k).to_string(),
+                                theme::TRACK_ON,
+                                MIXER_BUTTON,
+                            )
+                            .on_hover_text("Return on/off (off = muted)")
+                            .changed()
                             {
+                                r.muted = !on;
                                 self.shared.send(Command::SetTrackMute {
                                     track: ch,
                                     muted: r.muted,

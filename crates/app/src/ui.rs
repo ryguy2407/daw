@@ -212,6 +212,10 @@ impl DawApp {
         if let Some(port) = app.controller_ports.first().cloned() {
             app.connect_controller(Some(port), ctx);
         }
+        // Development aid (with DAW_SCREENSHOT): open a set at startup.
+        if let Some(path) = std::env::var_os("DAW_OPEN") {
+            app.open_project(path.into());
+        }
         app
     }
 

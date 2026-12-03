@@ -311,7 +311,11 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   within 600 ms join (Length drag, typing a name); undo/redo re-select the slot; Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y
   (not while typing); cleared when a set is opened/new; recordings aren't undoable), `Clip::set_name`,
   New MIDI clip (1 bar, empty), `MidiClip::notes_mut`, `clip::MIN_NOTE` public, `screenshot.rs`
-  (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes). UI keeps its own copy
+  (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes;
+  `DAW_OPEN=x.dawset` opens a set first). `theme.rs`: Live-like dark look (`apply` at startup: charcoal
+  panels, two-tone grey buttons with dark outlines; orange `ACCENT` = on/selected via `selection`, `TRACK_ON`
+  yellow activator (track number, = not muted), `SOLO` blue "S", `RECORD` red, `PLAY` green; `toggle`,
+  `lit_button`, `SELECTED_SURFACE` for the selected track column/lane header). Use theme colours for new UI. UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
 - `render-cli` (binary `render`): `render project x.dawset --arrangement` exports the timeline (the demo set has one); `render tone …`, `render instrument <id> [--preset name|file.json|all] [--midi file.mid]

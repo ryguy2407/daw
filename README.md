@@ -228,8 +228,9 @@ keyboard and MIDI keyboard play the selected track, and its instrument and knobs
 Under each track: a stereo level meter (left bar above right; the white line holds the
 recent peak; the tick marks 0 dB; the little light on the right turns red if it ever went
 over 0 dB, click it to clear; hover for exact levels), the volume in dB and the pan (**50L** … **C** … **50R**;
-drag them, double-click to reset), **Mute**, and **Solo** (only soloed tracks are heard;
-Ctrl-click solos just that one), and the sends **A** and **B** (how much goes to each return
+drag them, double-click to reset), the **track on/off** button with the track's number
+(yellow = on, grey = muted, as in Live), **S** for solo (blue when on; only soloed tracks are
+heard; Ctrl-click solos just that one), and the sends **A** and **B** (how much goes to each return
 track; drag up from "off", double-click for off). **Master** under the scenes sets the overall
 volume.
 

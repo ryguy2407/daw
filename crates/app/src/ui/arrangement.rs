@@ -470,11 +470,8 @@ impl DawApp {
             .iter()
             .any(|t| !self.shared.following[t.slot].load(Ordering::Relaxed));
         ui.horizontal_wrapped(|ui| {
-            let back = egui::Button::new("▶ Back to Arrangement").fill(if away {
-                Color32::from_rgb(200, 120, 30)
-            } else {
-                ui.visuals().widgets.inactive.weak_bg_fill
-            });
+            let back =
+                crate::theme::lit_button("▶ Back to Arrangement", away, crate::theme::ACCENT);
             if ui
                 .add(back)
                 .on_hover_text(
@@ -488,13 +485,11 @@ impl DawApp {
             ui.separator();
             let recording = self.arrangement.recording.is_some();
             let flash = (ui.input(|i| i.time) * 4.0) as i64 % 2 == 0;
-            let rec = egui::Button::new(egui::RichText::new("● Record to Arrangement").color(
-                if recording && flash {
-                    Color32::from_rgb(230, 60, 60)
-                } else {
-                    ui.visuals().text_color()
-                },
-            ));
+            let rec = crate::theme::lit_button(
+                "● Record to Arrangement",
+                recording && flash,
+                crate::theme::RECORD,
+            );
             if ui
                 .add(rec)
                 .on_hover_text(
@@ -909,7 +904,7 @@ impl DawApp {
                 pos2(lanes.left() - 2.0, top + LANE_H),
             );
             let fill = if i == self.current {
-                visuals.selection.bg_fill.gamma_multiply(0.35)
+                crate::theme::SELECTED_SURFACE
             } else {
                 visuals.faint_bg_color
             };

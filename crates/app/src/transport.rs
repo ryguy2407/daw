@@ -32,7 +32,7 @@ const REC_LENGTHS: [(Option<u32>, &str); 5] = [
     (Some(8), "8 bars"),
 ];
 
-const RECORDING: egui::Color32 = egui::Color32::from_rgb(200, 50, 50);
+const RECORDING: egui::Color32 = crate::theme::RECORD;
 
 pub struct TransportPanel {
     bpm: f64,
@@ -141,8 +141,10 @@ impl TransportPanel {
         let flash = (ui.input(|i| i.time) * 4.0) as i64 % 2 == 0;
         ui.horizontal(|ui| {
             let label = if playing { "■ Stop" } else { "▶ Play" };
+            // Green while playing, like Live's play button.
+            let play = crate::theme::lit_button(label, playing, crate::theme::PLAY);
             if ui
-                .add(egui::Button::new(label).min_size(egui::vec2(70.0, 0.0)))
+                .add(play.min_size(egui::vec2(70.0, 0.0)))
                 .on_hover_text("Space bar")
                 .clicked()
             {
@@ -265,8 +267,8 @@ impl TransportPanel {
             for i in 0..per_bar.min(16) {
                 let lit = playing && i == in_bar;
                 let colour = match (lit, i) {
-                    (true, 0) => egui::Color32::from_rgb(255, 170, 40),
-                    (true, _) => egui::Color32::from_rgb(120, 200, 120),
+                    (true, 0) => crate::theme::ACCENT,
+                    (true, _) => crate::theme::PLAY,
                     _ => ui.visuals().widgets.inactive.bg_fill,
                 };
                 let (rect, _) =
