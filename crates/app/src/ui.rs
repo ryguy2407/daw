@@ -290,6 +290,18 @@ impl DawApp {
         }
     }
 
+    /// The notes held on the computer keyboard, lowest first. Shows what the app
+    /// actually receives: some laptop keyboards can't report every combination of keys.
+    fn held_keys_line(&self, ui: &mut egui::Ui) {
+        let mut notes: Vec<u8> = self.held_keys.values().copied().collect();
+        if notes.is_empty() {
+            return;
+        }
+        notes.sort_unstable();
+        let names: Vec<String> = notes.into_iter().map(keys::note_name).collect();
+        ui.label(format!("Keys held: {}", names.join(" ")));
+    }
+
     /// Computer-keyboard playing. Ignored while a text field has focus.
     fn handle_keys(&mut self, ctx: &egui::Context) {
         if ctx.memory(|m| m.focused().is_some()) {
@@ -592,6 +604,7 @@ impl eframe::App for DawApp {
                     }
                 }
                 ui.separator();
+                self.held_keys_line(ui);
                 ui.weak(format!(
                     "Play: A–L white keys, W E T Y U O black keys · Z/X octave (A = {}) · \
                      MIDI keyboard + sustain pedal supported · Tab: Session/Arrangement · \
