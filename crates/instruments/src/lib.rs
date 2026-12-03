@@ -6,6 +6,7 @@
 use engine::{Instrument, Preset};
 
 mod common;
+mod epiano;
 mod fm;
 mod subtractive;
 mod vocoder;
@@ -26,7 +27,8 @@ pub struct InstrumentInfo {
 }
 
 /// The registry: every built-in instrument.
-pub static INSTRUMENTS: &[InstrumentInfo] = &[subtractive::INFO, fm::INFO, vocoder::INFO];
+pub static INSTRUMENTS: &[InstrumentInfo] =
+    &[subtractive::INFO, fm::INFO, vocoder::INFO, epiano::INFO];
 
 pub fn find(id: &str) -> Option<&'static InstrumentInfo> {
     INSTRUMENTS.iter().find(|i| i.id == id)

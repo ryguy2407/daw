@@ -66,6 +66,7 @@ cargo run -p render-cli -- tone --freq 440 --volume -12 --seconds 2 --out render
 cargo run -p render-cli -- list                                  # instruments, params, presets
 cargo run --release -p render-cli -- instrument subtractive --preset all --out renders/subtractive
 cargo run --release -p render-cli -- instrument subtractive --preset Pluck --midi riff.mid --out renders/riff.wav
+cargo run --release -p render-cli -- instrument epiano --preset all --out renders/epiano
 cargo run -p render-cli -- demo-midi --out renders/demo.mid          # the demo pattern as a .mid
 cargo run -p render-cli -- test-voice --out renders/voice.wav        # synthetic voice + voice.mid chords
 cargo run --release -p render-cli -- instrument vocoder --preset all --input renders/voice.wav --midi renders/voice.mid --out renders/vocoder
@@ -79,6 +80,23 @@ cargo run -p app --example list_devices   # diagnose audio devices (outputs, the
 cargo test -p app -- --ignored --nocapture  # live mic -> engine test (needs a mic)
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 ```
+
+## Electric Piano
+
+A modelled tine/reed electric piano (`epiano`), with its knobs in four groups:
+
+- **Mallet**: *Stiffness* (soft felt → hard), *Force* (how much harder playing makes it
+  louder and brighter), *Mallet Noise*.
+- **Fork**: *Tine Decay*, *Bell* (the glassy overtone in the attack), *Tone Bar* and *Tone
+  Decay* (the long, pure tail). Low notes ring longer than high ones.
+- **Damper**: *Release* (how fast the felt stops a note), *Damper Noise*.
+- **Pickup**: *Tine* (magnetic) or *Reed* (electrostatic, more nasal); *Symmetry* (off-centre
+  = bark, 0 = hollow octave sound), *Distance* (far = cleaner), *Drive* (how hard the tine
+  swings into the pickup: loud notes get dirty first).
+- **Output**: *Tone* (low-pass), *Tremolo*, *Trem Rate*, *Volume*.
+
+Presets: Classic Tine, Barking Tine, Mellow Ballad, Glass Tine, Reed Pop, Reed Grit. Play it with
+velocity: soft notes are round and clean, hard ones bark.
 
 ## Audio input (vocoder)
 

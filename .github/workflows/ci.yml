@@ -55,6 +55,8 @@ jobs:
         run: cargo run -p render-cli -- demo-midi --out renders/demo.mid
       - name: Render the MIDI file (with the tone as audio input) and check it
         run: cargo run -p render-cli -- instrument subtractive --preset Pluck --midi renders/demo.mid --input renders/tone-${{ runner.os }}.wav --out renders/demo-${{ runner.os }}.wav
+      - name: Render every Electric Piano preset and check them
+        run: cargo run -p render-cli -- instrument epiano --preset all --midi renders/demo.mid --out renders/epiano-${{ runner.os }}
 
       # Vocoder: synthetic voice + matching chords, through the 8-bit vocoder.
       - name: Write test voice

@@ -124,7 +124,8 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   arrives exactly on time: portamento), `FmOperator` (phase-mod sine + averaged feedback), `Noise` (xorshift
   white), `DcBlocker` (10 Hz one-pole HP; FM at integer ratios makes DC), `PitchDetector` (YIN on a
   low-passed, decimated ~12 kHz copy; fixed buffers; estimate every ~5 ms; `None` for silence/noise),
-  `Click` (1 ms fade-in sine blip, metronome), `Scale` (12-bit note mask) + `Quantizer` (snap to scale with hysteresis), `StreamResampler` (live linear
+  `Click` (1 ms fade-in sine blip, metronome), `Resonator` (modal: decaying rotating phasor,
+  `set(freq, t60)`, `set_decay` keeps the level, exact `amplitude()`, flushed when silent), `Scale` (12-bit note mask) + `Quantizer` (snap to scale with hysteresis), `StreamResampler` (live linear
   rate conversion), `midi_to_hz`/`hz_to_midi`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`,
   `ParamDef::new` const), `Preset` (key→value pairs, unspecified = default), `apply_preset`, `preset_values`;
@@ -236,6 +237,15 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   of trims/gaps; WSL's mic is very bursty (~1 gap per 10 s there). `InstrumentInfo.uses_input` makes the CLI demand `--input` and the app show a
   hint. `common.rs`: `p()` ParamDef shorthand, `db_to_gain`, `pick_voice`
   (same note → free → quietest releasing → oldest), shared by all instruments.
+  `epiano` ("Electric Piano", 16 voices): modal model. Mallet = raised-cosine force pulse
+  (contact 4..0.3 ms by Stiffness, shorter for harder hits/treble) into three `dsp::Resonator`s
+  (tine + tone bar at the pitch, bell at 7.1×, decays halve every 18 semitones up; key up = all
+  damped to Release) → `Pickup` curve (Tine: Lorentzian magnet field 1/(1+((u-offset)/gap)²);
+  Reed: capacitor gap/(gap-x), tanh-limited to 90 % of the gap), normalised by the RMS of a
+  medium swing so knobs change tone more than level; velocity → size (vel^(2·Force)) so hard
+  notes bark; mallet/damper noise via band-passed `Noise`; shared DC blocker, Tone LP, tremolo.
+  Same note = re-strike the ringing tine; stealing a different note fades it 3 ms first
+  (`pending`). Presets Classic Tine, Barking Tine, Mellow Ballad, Glass Tine, Reed Pop, Reed Grit.
   Factory presets live in code; user presets are JSON files (see app `presets.rs`).
 - `app` (binary `daw`): `audio.rs` wraps cpal (`AudioOutput::start(device, make_host)`, `AudioInput::start(device,
   out_rate)` → mono at the output rate into an rtrb ring; `#[ignore]` hardware test pulls a real mic through a Host); lists devices with the host
