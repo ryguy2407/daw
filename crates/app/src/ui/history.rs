@@ -197,6 +197,8 @@ impl DawApp {
             }
         }
         self.editing_return = None;
+        // Show what changed.
+        self.detail = super::Detail::Clip;
         if i != self.current {
             self.select_track(i);
         }

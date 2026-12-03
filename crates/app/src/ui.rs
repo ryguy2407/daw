@@ -27,6 +27,14 @@ use crate::{keys, midi};
 /// Velocity for notes played on the computer keyboard.
 const KEY_VELOCITY: f32 = 0.8;
 
+/// What the bottom area shows: the selected clip, or the selected track's (or
+/// return's) instrument and effects. Like Ableton's Clip/Device View.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Clip,
+    Device,
+}
+
 pub struct DawApp {
     /// Queues shared with the audio thread and the MIDI thread.
     shared: Arc<HostShared>,
@@ -69,6 +77,10 @@ pub struct DawApp {
     arrangement: arrangement::ArrangementView,
     /// Tab was pressed (taken from egui's input in `raw_input_hook`): switch views.
     tab_pressed: bool,
+    /// Shift+Tab was pressed: switch the bottom area between clip and device.
+    shift_tab_pressed: bool,
+    /// What the bottom area shows.
+    detail: Detail,
     /// Master volume (dB) and meter levels.
     master_db: f32,
     master_meter: Meter,
@@ -149,6 +161,8 @@ impl DawApp {
             roll: Default::default(),
             arrangement: Default::default(),
             tab_pressed: false,
+            shift_tab_pressed: false,
+            detail: Detail::Device,
             master_db: 0.0,
             master_meter: Meter::default(),
             current: 0,
@@ -451,6 +465,27 @@ impl DawApp {
 
 impl DawApp {
     /// Session / Arrangement tabs (Tab switches, unless typing).
+    /// Clip | Device switch above the bottom area (Shift+Tab).
+    fn detail_switch(&mut self, ui: &mut egui::Ui) {
+        if std::mem::take(&mut self.shift_tab_pressed) {
+            self.detail = match self.detail {
+                Detail::Clip => Detail::Device,
+                Detail::Device => Detail::Clip,
+            };
+        }
+        ui.horizontal(|ui| {
+            for (d, label) in [(Detail::Clip, "Clip"), (Detail::Device, "Device")] {
+                if ui
+                    .selectable_label(self.detail == d, label)
+                    .on_hover_text("Shift+Tab")
+                    .clicked()
+                {
+                    self.detail = d;
+                }
+            }
+        });
+    }
+
     fn view_switch(&mut self, ui: &mut egui::Ui) {
         if std::mem::take(&mut self.tab_pressed) {
             self.arrangement.shown = !self.arrangement.shown;
@@ -489,10 +524,14 @@ impl eframe::App for DawApp {
                 repeat,
                 modifiers,
                 ..
-            } if modifiers.is_none() => {
+            } if modifiers.is_none() || *modifiers == egui::Modifiers::SHIFT => {
                 // (Holding Tab down doesn't flip back and forth.)
                 if *pressed && !*repeat {
-                    self.tab_pressed = true;
+                    if modifiers.shift {
+                        self.shift_tab_pressed = true;
+                    } else {
+                        self.tab_pressed = true;
+                    }
                 }
                 false
             }
@@ -536,19 +575,27 @@ impl eframe::App for DawApp {
                     self.arrangement_view(ui);
                 } else {
                     self.session_grid(ui);
-                    ui.separator();
-                    self.clip_panel(ui);
                 }
                 ui.separator();
-                let sample_rate = self.sample_rate();
-                match self.editing_return {
-                    Some(k) => self.returns[k].editor_ui(ui, &self.shared, sample_rate),
-                    None => self.tracks[self.current].editor_ui(ui, &self.shared, sample_rate),
+                self.detail_switch(ui);
+                match self.detail {
+                    Detail::Clip if self.arrangement.shown => self.placement_editor(ui),
+                    Detail::Clip => self.clip_panel(ui),
+                    Detail::Device => {
+                        let sample_rate = self.sample_rate();
+                        match self.editing_return {
+                            Some(k) => self.returns[k].editor_ui(ui, &self.shared, sample_rate),
+                            None => {
+                                self.tracks[self.current].editor_ui(ui, &self.shared, sample_rate)
+                            }
+                        }
+                    }
                 }
                 ui.separator();
                 ui.weak(format!(
                     "Play: A–L white keys, W E T Y U O black keys · Z/X octave (A = {}) · \
-                     MIDI keyboard + sustain pedal supported",
+                     MIDI keyboard + sustain pedal supported · Tab: Session/Arrangement · \
+                     Shift+Tab: Clip/Device",
                     keys::note_name(self.base_note)
                 ));
             });

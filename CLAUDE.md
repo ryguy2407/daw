@@ -83,7 +83,10 @@ Record to Arrangement: `Recording{open, done, started}`; PlayFrom(marker) if sto
 while recording; finishes on click or transport stop → `place` each segment, one `edit_lanes`.
 Decided (2026-12, user): a launched session clip takes only its own track off the timeline (Ableton's
 way); other tracks keep playing the arrangement. Tab is taken in `raw_input_hook` (before egui's focus
-navigation) to switch views.
+navigation) to switch views; Shift+Tab likewise flips the bottom area (`DawApp.detail: Detail::{Clip,
+Device}`, `detail_switch`; default Device): Clip = `clip_panel` (session) or `placement_editor`
+(arrangement), Device = selected track/return `editor_ui`. Clicking a clip/inserting/undo → Clip;
+clicking a track or return name → Device.
 Engine `arrangement.rs`: `Placement{start, length, offset, clip}` (clip loops to fill `length`;
 `clip_pos`), `Lane` (sorted placements; `events` = notes starting inside a placement, offs cut at its
 end, notes already under way skipped; `render_audio` with 2 ms edge fades). Host `Track{lane, follow,

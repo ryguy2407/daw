@@ -331,6 +331,12 @@ impl DawApp {
         } else if select_track.is_some() || clicked_cell.is_some() {
             self.editing_return = None;
         }
+        // A track or return name shows its device; a clip slot shows the clip.
+        if select_return.is_some() || select_track.is_some() {
+            self.detail = super::Detail::Device;
+        } else if clicked_cell.is_some() {
+            self.detail = super::Detail::Clip;
+        }
         if let Some((i, exclusive)) = solo_clicked {
             self.solo_track(i, exclusive);
         }

@@ -185,6 +185,13 @@ Select a MIDI clip and its notes appear under the grid:
 - **Undo / redo** any clip edit with **Ctrl+Z** / **Ctrl+Shift+Z** (or **Ctrl+Y**), or ↶ ↷ in
   the clip panel: notes, velocity, quantize, length, name, deleting or adding a clip.
 
+## Clip and Device (the bottom area)
+
+Below the grid (or the timeline) is one area that shows either the **Clip** (piano roll, or the
+audio clip's settings) or the **Device** (the selected track's instrument and effects, or a
+return's effects). Switch with the **Clip | Device** buttons or **Shift+Tab**. Clicking a clip
+shows Clip; clicking a track or return name shows Device.
+
 ## Arrangement View (the timeline)
 
 **Session** / **Arrangement** above the grid (or **Tab**) switches views. The Arrangement View

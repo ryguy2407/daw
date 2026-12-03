@@ -285,6 +285,7 @@ impl DawApp {
         let (lane, at) = place(&self.tracks[i].arrangement, Placement::new(start, clip));
         self.edit_lanes(vec![(i, lane)]);
         self.arrangement.selected = Some((self.tracks[i].slot, at));
+        self.detail = super::Detail::Clip;
     }
 
     /// The selected clip: (index into tracks, index in its timeline).
@@ -461,8 +462,6 @@ impl DawApp {
         self.arrangement_toolbar(ui);
         ui.add_space(4.0);
         self.timeline(ui);
-        ui.add_space(4.0);
-        self.placement_editor(ui);
     }
 
     fn arrangement_toolbar(&mut self, ui: &mut egui::Ui) {
@@ -694,6 +693,7 @@ impl DawApp {
             if i < self.tracks.len() {
                 self.select_track(i);
                 self.editing_return = None;
+                self.detail = super::Detail::Device;
             }
         }
 
@@ -714,6 +714,7 @@ impl DawApp {
                     Some((index, part)) => {
                         let orig = self.tracks[i].arrangement[index].clone();
                         self.arrangement.selected = Some((slot, index));
+                        self.detail = super::Detail::Clip;
                         self.arrangement.drag = Some(Drag {
                             part,
                             track: i,
@@ -1085,7 +1086,7 @@ impl DawApp {
 
     /// Under the timeline: the selected clip, to edit. Its notes, name and loop length
     /// belong to this copy only (not the session clip it came from).
-    fn placement_editor(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn placement_editor(&mut self, ui: &mut egui::Ui) {
         let Some((i, index)) = self.selected_placement() else {
             ui.weak("Click a clip on the timeline to edit it here.");
             return;
