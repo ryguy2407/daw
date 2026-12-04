@@ -299,6 +299,22 @@ enum Command {
         /// How many times to play the progression.
         #[arg(long, default_value_t = 2)]
         repeats: u32,
+        /// Also a bassline in this style (part of its name: roots, rock, fifth,
+        /// octaves, push, walking, gallop, arpeggio): writes <out>-bass.wav and
+        /// <out>-mix.wav.
+        #[arg(long)]
+        bassline: Option<String>,
+        /// Bassline movement: 0 = chord notes only .. 1 = lots of passing notes.
+        #[arg(long, default_value_t = 0.4)]
+        movement: f32,
+        /// Bassline take (another take, other choices).
+        #[arg(long, default_value_t = 0)]
+        take: u32,
+        /// Instrument and preset for the bassline.
+        #[arg(long, default_value = "subtractive")]
+        bass_instrument: String,
+        #[arg(long, default_value = "Fat Bass")]
+        bass_sound: String,
         #[arg(long, default_value_t = 100.0)]
         tempo: f64,
         #[arg(long, default_value_t = 48_000)]
@@ -424,6 +440,11 @@ fn main() -> ExitCode {
             open,
             bass,
             repeats,
+            bassline,
+            movement,
+            take,
+            bass_instrument,
+            bass_sound,
             tempo,
             sample_rate,
             out,
@@ -441,6 +462,11 @@ fn main() -> ExitCode {
                 repeats: repeats.clamp(1, 16),
                 tempo: tempo.clamp(20.0, 400.0),
                 sample_rate,
+                bassline: bassline.as_deref(),
+                movement,
+                take,
+                bass_instrument: &bass_instrument,
+                bass_sound: Some(&bass_sound),
             },
             &out,
         ),
@@ -1009,7 +1035,7 @@ fn slug(name: &str) -> String {
         .join("-")
 }
 
-fn check_file(path: &Path, expect_silent_end: bool) -> Result<bool, String> {
+pub(crate) fn check_file(path: &Path, expect_silent_end: bool) -> Result<bool, String> {
     let (samples, sample_rate, channels) = engine::wav::read(path)?;
     let report = if expect_silent_end {
         Report::analyse_with_tail(&samples, sample_rate * channels as u32)
@@ -1036,6 +1062,11 @@ fn check_file(path: &Path, expect_silent_end: bool) -> Result<bool, String> {
 }
 
 /// Write a 32-bit float WAV (see [`engine::wav::write`]).
-fn write_wav(path: &Path, samples: &[f32], channels: u16, sample_rate: u32) -> Result<(), String> {
+pub(crate) fn write_wav(
+    path: &Path,
+    samples: &[f32],
+    channels: u16,
+    sample_rate: u32,
+) -> Result<(), String> {
     engine::wav::write(path, samples, channels, sample_rate)
 }

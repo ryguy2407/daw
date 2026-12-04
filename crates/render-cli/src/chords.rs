@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use songwriter::bass::{self, BASS_STYLES, BassSettings, BassStyle};
 use songwriter::chords::{self, PRESETS, RHYTHMS, Rhythm};
 use songwriter::theory::{Inversion, KEY_NAMES, Key, SCALES, Scale, Voicing};
 
@@ -23,6 +24,12 @@ pub struct Options<'a> {
     pub repeats: u32,
     pub tempo: f64,
     pub sample_rate: u32,
+    /// Also a bassline in this style (`<out>-bass.wav` and `<out>-mix.wav`).
+    pub bassline: Option<&'a str>,
+    pub movement: f32,
+    pub take: u32,
+    pub bass_instrument: &'a str,
+    pub bass_sound: Option<&'a str>,
 }
 
 fn slug(s: &str) -> String {
@@ -49,6 +56,75 @@ fn find_rhythm(name: &str) -> Result<Rhythm, String> {
             let names: Vec<_> = RHYTHMS.iter().map(|r| r.name()).collect();
             format!("unknown rhythm '{name}'. Available: {}", names.join(", "))
         })
+}
+
+fn find_bass_style(name: &str) -> Result<BassStyle, String> {
+    BASS_STYLES
+        .iter()
+        .copied()
+        .find(|b| slug(b.name()).contains(&slug(name)))
+        .ok_or_else(|| {
+            let names: Vec<_> = BASS_STYLES.iter().map(|b| b.name()).collect();
+            format!(
+                "unknown bass style '{name}'. Available: {}",
+                names.join(", ")
+            )
+        })
+}
+
+/// The clip's notes repeated `repeats` times.
+fn repeated(clip: &engine::MidiClip, repeats: u32) -> Vec<Note> {
+    let mut notes = Vec::new();
+    for r in 0..repeats.max(1) {
+        let offset = r as f64 * clip.length;
+        notes.extend(clip.notes().iter().map(|n| Note {
+            start: n.start + offset,
+            length: n.length,
+            note: n.note,
+            velocity: n.velocity,
+        }));
+    }
+    notes
+}
+
+/// Write `notes` as a .mid next to `out` and render them on an instrument.
+fn render_part(
+    notes: &[Note],
+    instrument: &str,
+    sound: Option<&str>,
+    opts: &Options,
+    out: &Path,
+) -> Result<bool, String> {
+    let midi = out.with_extension("mid");
+    if let Some(dir) = midi.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    std::fs::write(&midi, crate::song::pattern_to_midi(notes, opts.tempo))
+        .map_err(|e| format!("{}: {e}", midi.display()))?;
+    println!("Wrote {}", midi.display());
+    let song = Song::from_pattern(notes, opts.tempo);
+    let render = crate::RenderOptions {
+        song: &song,
+        input: &[],
+        kit: None,
+        tail: 3.0,
+        sample_rate: opts.sample_rate,
+        play: None,
+    };
+    crate::render_instrument(instrument, sound, &render, out)
+}
+
+/// Sum two mono WAVs into `out` and check it.
+fn mix(a: &Path, b: &Path, out: &Path, sample_rate: u32) -> Result<bool, String> {
+    let (x, _, _) = engine::wav::read(a)?;
+    let (y, _, _) = engine::wav::read(b)?;
+    let n = x.len().max(y.len());
+    let sum: Vec<f32> = (0..n)
+        .map(|i| x.get(i).copied().unwrap_or(0.0) + y.get(i).copied().unwrap_or(0.0))
+        .collect();
+    crate::write_wav(out, &sum, 1, sample_rate)?;
+    println!("Wrote {} (chords + bass)", out.display());
+    crate::check_file(out, true)
 }
 
 fn find_key(name: &str) -> Result<u8, String> {
@@ -132,31 +208,44 @@ fn render_one(opts: &Options, out: &Path) -> Result<bool, String> {
             .collect();
         println!("  {:<8} {}", key.chord_name(p.chord), names.join(" "));
     }
-    let mut notes = Vec::new();
-    for r in 0..opts.repeats.max(1) {
-        let offset = r as f64 * clip.length;
-        notes.extend(clip.notes().iter().map(|n| Note {
-            start: n.start + offset,
-            length: n.length,
-            note: n.note,
-            velocity: n.velocity,
-        }));
+    let notes = repeated(&clip, opts.repeats);
+    let mut ok = render_part(&notes, opts.instrument, opts.sound, opts, out)?;
+    if let Some(style) = opts.bassline {
+        let settings = BassSettings {
+            style: find_bass_style(style)?,
+            movement: opts.movement.clamp(0.0, 1.0),
+            take: opts.take,
+            ..BassSettings::default()
+        };
+        let line = bass::make_clip(key, &progression, &settings);
+        let names: Vec<_> = line
+            .notes()
+            .iter()
+            .map(|n| format!("{}{}", key.note_name(n.note % 12), n.note as i32 / 12 - 1))
+            .collect();
+        println!(
+            "{} ({}): {}",
+            line.name,
+            settings.style.name(),
+            names.join(" ")
+        );
+        let stem = out
+            .file_stem()
+            .map_or("chords".into(), |s| s.to_string_lossy().into_owned());
+        let bass_out = out.with_file_name(format!("{stem}-bass.wav"));
+        ok &= render_part(
+            &repeated(&line, opts.repeats),
+            opts.bass_instrument,
+            opts.bass_sound,
+            opts,
+            &bass_out,
+        )?;
+        ok &= mix(
+            out,
+            &bass_out,
+            &out.with_file_name(format!("{stem}-mix.wav")),
+            opts.sample_rate,
+        )?;
     }
-    let midi = out.with_extension("mid");
-    if let Some(dir) = midi.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    std::fs::write(&midi, crate::song::pattern_to_midi(&notes, opts.tempo))
-        .map_err(|e| format!("{}: {e}", midi.display()))?;
-    println!("Wrote {}", midi.display());
-    let song = Song::from_pattern(&notes, opts.tempo);
-    let render = crate::RenderOptions {
-        song: &song,
-        input: &[],
-        kit: None,
-        tail: 3.0,
-        sample_rate: opts.sample_rate,
-        play: None,
-    };
-    crate::render_instrument(opts.instrument, opts.sound, &render, out)
+    Ok(ok)
 }

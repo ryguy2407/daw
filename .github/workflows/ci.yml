@@ -65,6 +65,12 @@ jobs:
         run: cargo run -p render-cli -- groove --grid --fills 1 --humanize 1 --swing 0.3 --out renders/groove-${{ runner.os }}
       - name: Render every Songwriter chord progression (fingerpicked, with bass) and check them
         run: cargo run -p render-cli -- chords --preset all --key D --rhythm fingerpick --bass --out renders/chords-${{ runner.os }}
+      - name: Render a progression with every bassline style (chords + bass + mix) and check them
+        shell: bash
+        run: |
+          for style in roots rock fifth octaves push walking gallop arpeggio; do
+            cargo run -p render-cli -- chords --preset andalusian --key A --rhythm strum --bassline $style --movement 0.7 --out renders/bass-${{ runner.os }}/$style.wav
+          done
       - name: Make the demo sample kit (SFZ + 24-bit WAVs) and play it with the Drummer
         run: |
           cargo run -p render-cli -- demo-kit --out renders/kit-${{ runner.os }}

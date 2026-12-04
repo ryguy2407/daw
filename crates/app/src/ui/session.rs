@@ -615,13 +615,15 @@ impl DawApp {
         }
     }
 
-    /// Put a clip an instrument made ("Make clip") on track `i`: in the selected slot
-    /// if it's this track's and empty, else the track's first empty slot. Undoable;
-    /// then shows it in the clip view.
+    /// Put a clip an instrument or the Songwriter made on track `i`: in the selected
+    /// scene if this track's slot there is empty, else the track's first empty slot.
+    /// Undoable; then shows it in the clip view.
     pub(super) fn place_made_clip(&mut self, i: usize, clip: MidiClip) {
         let track = &self.tracks[i];
+        // The selected scene (on any track) if this track's slot there is empty, so
+        // parts made one after another (chords, then bass) line up in one scene.
         let scene = match self.selected_slot() {
-            Some((t, s)) if t == i && track.clips[s].is_none() => Some(s),
+            Some((_, s)) if track.clips[s].is_none() => Some(s),
             _ => track.clips.iter().position(Option::is_none),
         };
         let Some(scene) = scene else {

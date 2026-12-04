@@ -67,7 +67,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (Arrangement View, milestone 8: steps 1–3 done)
 Songwriter plan (agreed 2026-12, user: a Songwriter panel that writes clips onto tracks (not self-playing
 instruments); styles Pop/Rock, Cinematic/Western, Folk; chords first): (1) theory core + (2) chords ✅
-(3) bassline generator following the progression (4) melody generator. Not saved in sets yet.
+(3) bassline generator ✅ (4) melody generator. Not saved in sets yet.
 `songwriter` crate: `theory` (`Scale` (Major, Minor, HarmonicMinor, Dorian, Mixolydian, Phrygian,
 PhrygianDominant; `steps`, `is_minor`), `Key{tonic pc, scale}` (`diatonic(sevenths)` by stacking thirds,
 `borrowed()` (common outside chords per major/minor), `chord_name` (flats/sharps from the key signature;
@@ -81,7 +81,16 @@ chords stay root position) and `chords` (`ProgChord{chord, beats}`, `Style`, `PR
 its scale), `Rhythm` (Held, Halves, Quarters, Eighths, Pushed 3+3+2, Strum (rolled downs, top-3 ups,
 `ROLL` 0.025 beat), ArpUp, ArpUpDown, FolkPick (alternating bass + upper notes), OomPah), one-bar
 `pattern`s repeated and cut at each chord's end; `voiced` (leads from the last chord without its added
-bass), `make_clip(key, prog, voicing, rhythm)` → `MidiClip` named "C-G-Am-F").
+bass), `make_clip(key, prog, voicing, rhythm)` → `MidiClip` named "C-G-Am-F") and `bass`
+(`BassStyle` ×8 (Roots, RockEighths, RootFifth, Octaves, PopPush, Walking, Gallop, Arpeggio) as one-bar
+`Hit{at, length, velocity, Role::{Root, Third, Fifth, Octave, Passing}}` patterns; `BassSettings{style,
+movement 0..1, low (default 28 = E1), take}`; `roots` = each root nearest the last within low..=low+14;
+`approach` = scale step (≤ 2) beside the next root, chromatic if that would repeat the root or the walk's
+last note, from the side the line is on; `walk` (beats 2–3: far = scale steps toward the next root, near
+= chord tones up / third + step above root down); movement = off-beat roots → fifth/octave, last note
+before a change → approach, sparse styles get an eighth pick-up; dice = splitmix of (take, chord, hit);
+the last chord leads back into the first; clip "Bass C-G-Am-F"). Tests: root on every change, range,
+chord tones only at 0 movement, walking lands within 2 semitones, takes repeat/differ.
 Drum machine plan (agreed 2026-12, user: both sound sources, both beat routes, Rock/Pop style first):
 (1) synthesised kit `drums` on General MIDI notes ✅ (2) beat generator `instruments::groove`: style + Density
 (sparse→dense) × Complexity (simple→complex), accents, ghost notes, fills, humanised timing/velocity ✅ (3) "Drummer" instrument plays
@@ -400,7 +409,10 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   for in-key and borrowed chords: pressing auditions live NoteOn/Off on the selected track (`audition`
   diffs the held pad each frame; `release` when the tab isn't shown), click adds (or replaces the
   selected step); progression strip (width ∝ beats, click selects) + editor (beats ±, type, ◀ ▶ ✕);
-  Make clip → `place_made_clip` on the selected track). `xy_pad.rs`
+  Bass row: style, Movement slider, octave ("from E1"), Take ◀ ▶, Make bass clip. Each part has a
+  `target_picker` ("to: Selected track | Track N (instrument)", `chords_to`/`bass_to` engine slots,
+  removed → selected) and returns `Made{slot, clip}` → `place_made_clip`, which uses the selected
+  scene when this track's slot there is empty (so chords then bass line up in one scene)). `xy_pad.rs`
   (pad widget: click/drag sets both params via `from_normalized`, up = high, double-click = defaults,
   guides + accent dot, ends labelled; pure `to_unit`/`to_point` tested); `track.rs` draws an instrument's
   pad + `beside` knobs (rows of 3) first, then its other knobs. `kits.rs` (`KitSlot` per track: `path`
@@ -432,7 +444,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   lands within half a sample of its beat), `render groove [--density --complexity --fills --humanize --swing --ride --take --bars --tempo --preset] [--grid] --out` (`groove.rs`: generated beat on the Drums kit + .mid + text drum notation of bar 1 and the first fill; `--grid` = 3×3 sparse/medium/dense × simple/medium/complex), `render demo-midi --out x.mid`, `render demo-kit --out dir` (`kit.rs`: the modelled Drums
 sampled into `Demo Kit.sfz` + `samples/*.wav`, 24-bit stereo 44.1 kHz, 3 velocity layers × 2 round robins,
 hat choke; exercises the whole kit path), `render instrument drums|drummer --kit x.sfz`, `render chords [--preset P|all --key --scale --rhythm
---instrument --sound --center --open --bass --repeats --tempo] --out` (`chords.rs`: prints chords,
+--instrument --sound --center --open --bass --repeats --tempo] [--bassline STYLE --movement --take
+--bass-instrument --bass-sound (default subtractive "Fat Bass")] --out` (with a bassline also
+`<out>-bass.wav` + `<out>-mix.wav`, all checked) (`chords.rs`: prints chords,
 numerals and voicings, writes .mid + WAV via `render_instrument`; CI renders all presets), drum instruments (`InstrumentInfo.drums`) get `pattern::drum_demo()` (rock beat + fill, ride + ghost notes, side stick, then each drum soft/hard) instead of the melodic demo, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
   with known pitches, plus `v.mid` chords; `voice.rs`), `render list`,
   `render check file.wav`; writes 32-bit float

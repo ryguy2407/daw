@@ -1,10 +1,12 @@
 //! The Songwriter panel: pick a key, try chords from a palette of pads (press to hear
 //! them on the selected track), build a progression or start from a preset, choose
-//! a rhythm and voicing, then "Make clip" writes it into a slot of the selected
-//! track. The theory and generators live in the `songwriter` crate.
+//! a rhythm and voicing, then "Make clip" writes it into a slot of a track. A
+//! bassline that follows the progression goes to another track the same way. The
+//! theory and generators live in the `songwriter` crate.
 
 use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, StrokeKind, vec2};
 use engine::{Command, HostShared, MidiClip};
+use songwriter::bass::{self, BASS_STYLES, BassSettings};
 use songwriter::chords::{self, PRESETS, ProgChord, RHYTHMS, Rhythm, STYLES};
 use songwriter::theory::{
     Chord, Function, Inversion, KEY_NAMES, Key, QUALITIES, SCALES, Voicing, voice,
@@ -32,6 +34,23 @@ pub struct SongwriterPanel {
     /// Notes sounding for an audition, and which pad/chord they belong to.
     sounding: Vec<u8>,
     held: Option<Held>,
+    bass: BassSettings,
+    /// Which track (engine slot) each part's clip goes to; None = the selected one.
+    chords_to: Option<usize>,
+    bass_to: Option<usize>,
+}
+
+/// A track a part can be written to.
+pub struct Target {
+    pub slot: usize,
+    pub label: String,
+}
+
+/// A clip made by the panel, for the track with engine slot `slot` (None = the
+/// selected track).
+pub struct Made {
+    pub slot: Option<usize>,
+    pub clip: MidiClip,
 }
 
 /// What is being auditioned (pressed).
@@ -54,14 +73,24 @@ impl Default for SongwriterPanel {
             preset: Some(preset.name),
             sounding: Vec::new(),
             held: None,
+            bass: BassSettings::default(),
+            chords_to: None,
+            bass_to: None,
         }
     }
 }
 
 impl SongwriterPanel {
-    /// The panel. `target` names the selected track (the one it plays on and writes
-    /// to). Returns a clip when "Make clip" is pressed.
-    pub fn ui(&mut self, ui: &mut egui::Ui, shared: &HostShared, target: &str) -> Option<MidiClip> {
+    /// The panel. `tracks` are the tracks parts can go to; `selected` names the
+    /// selected track (pads play on it). Returns a clip when a "Make" button is
+    /// pressed.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        shared: &HostShared,
+        tracks: &[Target],
+        selected: &str,
+    ) -> Option<Made> {
         let mut made = None;
         let mut held = None;
         self.settings_row(ui);
@@ -71,23 +100,97 @@ impl SongwriterPanel {
         self.progression_strip(ui, &mut held);
         self.selected_editor(ui);
         ui.add_space(6.0);
+        let enabled = !self.progression.is_empty();
         ui.horizontal_wrapped(|ui| {
-            let enabled = !self.progression.is_empty();
+            ui.add_space(66.0);
             if ui
-                .add_enabled(enabled, egui::Button::new("Make clip"))
-                .on_hover_text("Write the progression, with this rhythm and voicing, into a clip slot of the selected track")
+                .add_enabled(enabled, egui::Button::new("Make chords clip"))
+                .on_hover_text(
+                    "Write the progression, with this rhythm and voicing, into a clip slot \
+                     (the selected scene's, if it's empty)",
+                )
                 .clicked()
             {
-                made = Some(chords::make_clip(
-                    self.key,
-                    &self.progression,
-                    &self.voicing,
-                    self.rhythm,
-                ));
+                made = Some(Made {
+                    slot: self.chords_to,
+                    clip: chords::make_clip(
+                        self.key,
+                        &self.progression,
+                        &self.voicing,
+                        self.rhythm,
+                    ),
+                });
             }
-            ui.weak(format!("Plays on and writes to {target}. Press a pad to hear it."));
+            target_picker(ui, "sw-chords-to", &mut self.chords_to, tracks);
+            ui.weak(format!("Pads play on {selected}."));
         });
+        ui.add_space(8.0);
+        if let Some(m) = self.bass_row(ui, tracks, enabled) {
+            made = Some(m);
+        }
         self.audition(held, shared);
+        made
+    }
+
+    /// Bassline: style, movement, octave, take, and its Make button.
+    fn bass_row(&mut self, ui: &mut egui::Ui, tracks: &[Target], enabled: bool) -> Option<Made> {
+        let mut made = None;
+        ui.horizontal_wrapped(|ui| {
+            let b = &mut self.bass;
+            ui.add_sized(
+                vec2(62.0, 20.0),
+                egui::Label::new(egui::RichText::new("Bass").weak()),
+            );
+            egui::ComboBox::from_id_salt("sw-bass-style")
+                .selected_text(b.style.name())
+                .show_ui(ui, |ui| {
+                    for st in BASS_STYLES {
+                        ui.selectable_value(&mut b.style, st, st.name())
+                            .on_hover_text(st.description());
+                    }
+                });
+            ui.label("Movement:");
+            ui.add(
+                egui::Slider::new(&mut b.movement, 0.0..=1.0)
+                    .show_value(false)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            )
+            .on_hover_text(
+                "Left: chord notes only. Right: passing notes, octave jumps and notes \
+                 that lead into the next chord",
+            );
+            let octave = b.low as i32 / 12 - 1;
+            if ui.small_button("−").on_hover_text("Octave down").clicked() {
+                b.low = b.low.saturating_sub(12).max(16);
+            }
+            ui.label(format!("from E{octave}"));
+            if ui.small_button("+").on_hover_text("Octave up").clicked() {
+                b.low = (b.low + 12).min(52);
+            }
+            ui.label("Take:");
+            if ui.small_button("◀").clicked() {
+                b.take = b.take.saturating_sub(1);
+            }
+            ui.label(format!("{}", b.take + 1));
+            if ui
+                .small_button("▶")
+                .on_hover_text("Another take: different choices with the same settings")
+                .clicked()
+            {
+                b.take += 1;
+            }
+            if ui
+                .add_enabled(enabled, egui::Button::new("Make bass clip"))
+                .on_hover_text("Write a bassline that follows the progression into a clip slot")
+                .clicked()
+            {
+                made = Some(Made {
+                    slot: self.bass_to,
+                    clip: bass::make_clip(self.key, &self.progression, &self.bass),
+                });
+            }
+            target_picker(ui, "sw-bass-to", &mut self.bass_to, tracks);
+        });
         made
     }
 
@@ -398,6 +501,30 @@ impl SongwriterPanel {
     pub fn release(&mut self, shared: &HostShared) {
         self.audition(None, shared);
     }
+}
+
+/// "to: [track]" for a part's Make button. None = whichever track is selected.
+fn target_picker(ui: &mut egui::Ui, id: &str, to: &mut Option<usize>, tracks: &[Target]) {
+    // A chosen track that has been removed falls back to the selected one.
+    if to.is_some_and(|s| tracks.iter().all(|t| t.slot != s)) {
+        *to = None;
+    }
+    ui.label("to");
+    let shown = match to {
+        None => "Selected track".to_string(),
+        Some(s) => tracks
+            .iter()
+            .find(|t| t.slot == *s)
+            .map_or_else(String::new, |t| t.label.clone()),
+    };
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(to, None, "Selected track");
+            for t in tracks {
+                ui.selectable_value(to, Some(t.slot), &t.label);
+            }
+        });
 }
 
 /// A chord pad: Roman numeral above, chord name below, coloured by function.

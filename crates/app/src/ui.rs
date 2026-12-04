@@ -623,17 +623,27 @@ impl eframe::App for DawApp {
                 }
                 match self.detail {
                     Detail::Songwriter => {
-                        let t = &self.tracks[self.current];
-                        let target = if t.audio {
-                            format!(
-                                "Track {} (an audio track: pick an instrument to hear chords)",
-                                t.slot + 1
-                            )
-                        } else {
-                            format!("Track {} ({})", t.slot + 1, t.instrument.name)
+                        let label = |t: &TrackUi| {
+                            let what = if t.audio { "audio" } else { t.instrument.name };
+                            format!("Track {} ({what})", t.slot + 1)
                         };
-                        if let Some(clip) = self.songwriter.ui(ui, &self.shared, &target) {
-                            self.place_made_clip(self.current, clip);
+                        let targets: Vec<_> = self
+                            .tracks
+                            .iter()
+                            .map(|t| crate::songwriter::Target {
+                                slot: t.slot,
+                                label: label(t),
+                            })
+                            .collect();
+                        let selected = label(&self.tracks[self.current]);
+                        if let Some(made) =
+                            self.songwriter.ui(ui, &self.shared, &targets, &selected)
+                        {
+                            let i = made
+                                .slot
+                                .and_then(|s| self.tracks.iter().position(|t| t.slot == s))
+                                .unwrap_or(self.current);
+                            self.place_made_clip(i, made.clip);
                         }
                     }
                     Detail::Clip if self.arrangement.shown => self.placement_editor(ui),
