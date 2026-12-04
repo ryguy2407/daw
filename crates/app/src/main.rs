@@ -12,6 +12,7 @@ mod platform;
 mod presets;
 mod returns;
 mod screenshot;
+mod songwriter;
 mod theme;
 mod track;
 mod transport;

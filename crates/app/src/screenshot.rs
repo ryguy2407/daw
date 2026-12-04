@@ -1,8 +1,9 @@
 //! Development aid: `DAW_SCREENSHOT=window.ppm cargo run -p app` saves a picture of the
 //! window about two seconds after it opens, then quits. Lets the UI be checked from a
 //! script (e.g. by Claude, which can't see the screen); add `DAW_OPEN=path/to/x.dawset`
-//! to open a set first, and `DAW_WINDOW_SIZE=1000x1100` for a different window size. PPM is a minimal image format: a short text header, then raw RGB
-//! bytes.
+//! to open a set first, `DAW_WINDOW_SIZE=1000x1100` for a different window size and
+//! `DAW_DETAIL=songwriter` to open on the Songwriter tab. PPM is a minimal image
+//! format: a short text header, then raw RGB bytes.
 
 use std::path::PathBuf;
 use std::sync::Arc;

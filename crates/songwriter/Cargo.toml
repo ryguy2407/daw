@@ -1,0 +1,11 @@
+[package]
+name = "songwriter"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Music theory and part generators (chords, later bass and melody) for the app's
+# Songwriter panel. Pure logic: no sound, no UI. Output is engine MIDI clips.
+[dependencies]
+engine.workspace = true

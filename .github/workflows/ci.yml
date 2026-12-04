@@ -63,6 +63,8 @@ jobs:
         run: cargo run -p render-cli -- instrument drummer --preset all --out renders/drummer-${{ runner.os }}
       - name: Generate and render the density x complexity grid of beats and check them
         run: cargo run -p render-cli -- groove --grid --fills 1 --humanize 1 --swing 0.3 --out renders/groove-${{ runner.os }}
+      - name: Render every Songwriter chord progression (fingerpicked, with bass) and check them
+        run: cargo run -p render-cli -- chords --preset all --key D --rhythm fingerpick --bass --out renders/chords-${{ runner.os }}
       - name: Make the demo sample kit (SFZ + 24-bit WAVs) and play it with the Drummer
         run: |
           cargo run -p render-cli -- demo-kit --out renders/kit-${{ runner.os }}

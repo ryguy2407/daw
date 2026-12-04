@@ -16,6 +16,7 @@
 
 mod analysis;
 mod audio_loop;
+mod chords;
 mod clicks;
 mod effect;
 mod groove;
@@ -265,6 +266,47 @@ enum Command {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// A Songwriter chord progression played on an instrument, plus a .mid file.
+    /// `--preset all` renders every progression into the --out directory.
+    Chords {
+        /// Progression (start of its name is enough, e.g. "andalusian"), or "all".
+        #[arg(long, short, default_value = "I–V–vi–IV")]
+        preset: String,
+        /// Key (tonic), e.g. C, F#, Bb.
+        #[arg(long, short, default_value = "C")]
+        key: String,
+        /// Scale [default: the progression's own], e.g. minor, dorian.
+        #[arg(long)]
+        scale: Option<String>,
+        /// Rhythm (part of its name), e.g. held, strum, arpeggio, fingerpicking.
+        #[arg(long, short, default_value = "quarters")]
+        rhythm: String,
+        /// Instrument to play it on.
+        #[arg(long, short, default_value = "epiano")]
+        instrument: String,
+        /// That instrument's preset.
+        #[arg(long)]
+        sound: Option<String>,
+        /// MIDI note the chords sit around (60 = middle C).
+        #[arg(long, default_value_t = 60)]
+        center: u8,
+        /// Spread voicing.
+        #[arg(long)]
+        open: bool,
+        /// Add the root below each chord.
+        #[arg(long)]
+        bass: bool,
+        /// How many times to play the progression.
+        #[arg(long, default_value_t = 2)]
+        repeats: u32,
+        #[arg(long, default_value_t = 100.0)]
+        tempo: f64,
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Output WAV file (or directory, with --preset all).
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// Write a small sampled drum kit (.sfz + WAVs) made from the modelled Drums,
     /// for testing `--kit` and the app's Kit picker.
     DemoKit {
@@ -371,6 +413,37 @@ fn main() -> ExitCode {
         } => set::export(&file, scene, bars, arrangement, sample_rate, &out),
         Command::DemoProject { out } => set::write_demo(&out),
         Command::DemoKit { out } => kit::write(&out),
+        Command::Chords {
+            preset,
+            key,
+            scale,
+            rhythm,
+            instrument,
+            sound,
+            center,
+            open,
+            bass,
+            repeats,
+            tempo,
+            sample_rate,
+            out,
+        } => chords::render(
+            &chords::Options {
+                preset: &preset,
+                key: &key,
+                scale: scale.as_deref(),
+                rhythm: &rhythm,
+                instrument: &instrument,
+                sound: sound.as_deref(),
+                center: center.clamp(36, 84),
+                open,
+                bass,
+                repeats: repeats.clamp(1, 16),
+                tempo: tempo.clamp(20.0, 400.0),
+                sample_rate,
+            },
+            &out,
+        ),
         Command::DemoMidi {
             tempo,
             transpose,

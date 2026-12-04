@@ -15,6 +15,7 @@ engine = { path = "crates/engine" }
 instruments = { path = "crates/instruments" }
 effects = { path = "crates/effects" }
 project = { path = "crates/project" }
+songwriter = { path = "crates/songwriter" }
 cpal = "0.18"
 eframe = "0.37"
 assert_no_alloc = "1.1"

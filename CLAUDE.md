@@ -57,6 +57,7 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
   /effects       # one file/module per effect + registry
   /dsp           # shared building blocks: oscillators, envelopes, filters, LFOs
   /app           # egui UI, device selection, wiring
+  /songwriter    # music theory + chord/bass/melody generators (pure, no UI)
   /render-cli    # offline renderer for testing (see below)
 /presets         # saved instrument/effect presets (JSON/RON)
 ```
@@ -64,6 +65,23 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
 ### Current state (Arrangement View, milestone 8: steps 1–3 done)
+Songwriter plan (agreed 2026-12, user: a Songwriter panel that writes clips onto tracks (not self-playing
+instruments); styles Pop/Rock, Cinematic/Western, Folk; chords first): (1) theory core + (2) chords ✅
+(3) bassline generator following the progression (4) melody generator. Not saved in sets yet.
+`songwriter` crate: `theory` (`Scale` (Major, Minor, HarmonicMinor, Dorian, Mixolydian, Phrygian,
+PhrygianDominant; `steps`, `is_minor`), `Key{tonic pc, scale}` (`diatonic(sevenths)` by stacking thirds,
+`borrowed()` (common outside chords per major/minor), `chord_name` (flats/sharps from the key signature;
+out-of-scale roots spelled like their numeral), `numeral` (degrees counted on plain major / natural minor,
+so bVII in Mixolydian; tritone = #IV), `fits`, `function` → `Function::{Tonic, Subdominant, Dominant,
+Borrowed}`), `Quality` (16, `intervals` (9ths as 14), `suffix`, `description`), `Chord{root rel. tonic,
+quality}`, `Voicing{center, open (drop-2 / spread triad), bass (root ≥ a 5th below), inversion: Auto
+(least movement from the previous chord, `movement` = nearest-note distances both ways, + 0.3·off-centre;
+first chord prefers root position) | Root | First | Second}`, `voice(key, chord, prev, &v)`; power
+chords stay root position) and `chords` (`ProgChord{chord, beats}`, `Style`, `PRESETS` (20, each with
+its scale), `Rhythm` (Held, Halves, Quarters, Eighths, Pushed 3+3+2, Strum (rolled downs, top-3 ups,
+`ROLL` 0.025 beat), ArpUp, ArpUpDown, FolkPick (alternating bass + upper notes), OomPah), one-bar
+`pattern`s repeated and cut at each chord's end; `voiced` (leads from the last chord without its added
+bass), `make_clip(key, prog, voicing, rhythm)` → `MidiClip` named "C-G-Am-F").
 Drum machine plan (agreed 2026-12, user: both sound sources, both beat routes, Rock/Pop style first):
 (1) synthesised kit `drums` on General MIDI notes ✅ (2) beat generator `instruments::groove`: style + Density
 (sparse→dense) × Complexity (simple→complex), accents, ghost notes, fills, humanised timing/velocity ✅ (3) "Drummer" instrument plays
@@ -375,7 +393,14 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   (not while typing); cleared when a set is opened/new; recordings aren't undoable), `Clip::set_name`,
   New MIDI clip (1 bar, empty), `MidiClip::notes_mut`, `clip::MIN_NOTE` public, `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes;
-  `DAW_OPEN=x.dawset` opens a set first; `DAW_WINDOW_SIZE=1000x1150` for a taller window). `xy_pad.rs`
+  `DAW_OPEN=x.dawset` opens a set first; `DAW_WINDOW_SIZE=1000x1150` for a taller window; `DAW_DETAIL=songwriter` opens that tab).
+  `songwriter.rs` (`SongwriterPanel` in `DawApp.songwriter`, third bottom tab `Detail::Songwriter`:
+  key/scale/progression preset (grouped by style; sets the scale)/rhythm, voicing (octave, Smooth/
+  inversions, Open, + Bass, 7ths palette); pads (`chord_pad`: numeral + name, coloured by `Function`)
+  for in-key and borrowed chords: pressing auditions live NoteOn/Off on the selected track (`audition`
+  diffs the held pad each frame; `release` when the tab isn't shown), click adds (or replaces the
+  selected step); progression strip (width ∝ beats, click selects) + editor (beats ±, type, ◀ ▶ ✕);
+  Make clip → `place_made_clip` on the selected track). `xy_pad.rs`
   (pad widget: click/drag sets both params via `from_normalized`, up = high, double-click = defaults,
   guides + accent dot, ends labelled; pure `to_unit`/`to_point` tested); `track.rs` draws an instrument's
   pad + `beside` knobs (rows of 3) first, then its other knobs. `kits.rs` (`KitSlot` per track: `path`
@@ -406,7 +431,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   sample, loops it 3x), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
   lands within half a sample of its beat), `render groove [--density --complexity --fills --humanize --swing --ride --take --bars --tempo --preset] [--grid] --out` (`groove.rs`: generated beat on the Drums kit + .mid + text drum notation of bar 1 and the first fill; `--grid` = 3×3 sparse/medium/dense × simple/medium/complex), `render demo-midi --out x.mid`, `render demo-kit --out dir` (`kit.rs`: the modelled Drums
 sampled into `Demo Kit.sfz` + `samples/*.wav`, 24-bit stereo 44.1 kHz, 3 velocity layers × 2 round robins,
-hat choke; exercises the whole kit path), `render instrument drums|drummer --kit x.sfz`, drum instruments (`InstrumentInfo.drums`) get `pattern::drum_demo()` (rock beat + fill, ride + ghost notes, side stick, then each drum soft/hard) instead of the melodic demo, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
+hat choke; exercises the whole kit path), `render instrument drums|drummer --kit x.sfz`, `render chords [--preset P|all --key --scale --rhythm
+--instrument --sound --center --open --bass --repeats --tempo] --out` (`chords.rs`: prints chords,
+numerals and voicings, writes .mid + WAV via `render_instrument`; CI renders all presets), drum instruments (`InstrumentInfo.drums`) get `pattern::drum_demo()` (rock beat + fill, ride + ghost notes, side stick, then each drum soft/hard) instead of the melodic demo, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
   with known pitches, plus `v.mid` chords; `voice.rs`), `render list`,
   `render check file.wav`; writes 32-bit float
   WAV, reads it back, checks silence/NaN/clipping/DC/clicks (`clicks.rs`: second-difference spikes 4x sharper than

@@ -33,6 +33,8 @@ const KEY_VELOCITY: f32 = 0.8;
 enum Detail {
     Clip,
     Device,
+    /// Chord progressions (later bass and melody) for the selected track.
+    Songwriter,
 }
 
 pub struct DawApp {
@@ -81,6 +83,7 @@ pub struct DawApp {
     shift_tab_pressed: bool,
     /// What the bottom area shows.
     detail: Detail,
+    songwriter: crate::songwriter::SongwriterPanel,
     /// Master volume (dB) and meter levels.
     master_db: f32,
     master_meter: Meter,
@@ -166,6 +169,7 @@ impl DawApp {
             tab_pressed: false,
             shift_tab_pressed: false,
             detail: Detail::Device,
+            songwriter: Default::default(),
             master_db: 0.0,
             master_meter: Meter::default(),
             current: 0,
@@ -219,6 +223,10 @@ impl DawApp {
         // Development aid (with DAW_SCREENSHOT): open a set at startup.
         if let Some(path) = std::env::var_os("DAW_OPEN") {
             app.open_project(path.into());
+        }
+        // Development aid: open on a given bottom tab (for screenshots).
+        if std::env::var("DAW_DETAIL").is_ok_and(|d| d.eq_ignore_ascii_case("songwriter")) {
+            app.detail = Detail::Songwriter;
         }
         app
     }
@@ -490,14 +498,22 @@ impl DawApp {
         if std::mem::take(&mut self.shift_tab_pressed) {
             self.detail = match self.detail {
                 Detail::Clip => Detail::Device,
-                Detail::Device => Detail::Clip,
+                Detail::Device | Detail::Songwriter => Detail::Clip,
             };
         }
         ui.horizontal(|ui| {
-            for (d, label) in [(Detail::Clip, "Clip"), (Detail::Device, "Device")] {
+            for (d, label, hint) in [
+                (Detail::Clip, "Clip", "Shift+Tab"),
+                (Detail::Device, "Device", "Shift+Tab"),
+                (
+                    Detail::Songwriter,
+                    "Songwriter",
+                    "Chord progressions for the selected track",
+                ),
+            ] {
                 if ui
                     .selectable_label(self.detail == d, label)
-                    .on_hover_text("Shift+Tab")
+                    .on_hover_text(hint)
                     .clicked()
                 {
                     self.detail = d;
@@ -602,7 +618,24 @@ impl eframe::App for DawApp {
                 }
                 ui.separator();
                 self.detail_switch(ui);
+                if self.detail != Detail::Songwriter {
+                    self.songwriter.release(&self.shared);
+                }
                 match self.detail {
+                    Detail::Songwriter => {
+                        let t = &self.tracks[self.current];
+                        let target = if t.audio {
+                            format!(
+                                "Track {} (an audio track: pick an instrument to hear chords)",
+                                t.slot + 1
+                            )
+                        } else {
+                            format!("Track {} ({})", t.slot + 1, t.instrument.name)
+                        };
+                        if let Some(clip) = self.songwriter.ui(ui, &self.shared, &target) {
+                            self.place_made_clip(self.current, clip);
+                        }
+                    }
                     Detail::Clip if self.arrangement.shown => self.placement_editor(ui),
                     Detail::Clip => self.clip_panel(ui),
                     Detail::Device => {
