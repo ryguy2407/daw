@@ -466,7 +466,8 @@ impl TrackUi {
                     .on_hover_text(
                         "Write what it's playing (8 bars) into a clip on this track: the \
                          selected empty slot, or the first empty one. Edit it in the piano \
-                         roll; while a clip plays, the instrument leaves the track to it",
+                         roll. Once the track has clips, they're in charge: launch one to \
+                         hear it, stop it for silence (delete them all to hand back)",
                     )
                     .clicked()
             {

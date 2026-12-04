@@ -1368,19 +1368,14 @@ impl Host {
                 }
                 let buf = &mut self.scratch[..frames];
                 if let Some(inst) = track.instrument.as_mut() {
-                    // A session clip, or an arrangement clip under the playhead.
-                    let clip_playing = track.player.state().playing.is_some()
-                        || (track.follow
-                            && track.lane.as_ref().is_some_and(|lane| {
-                                lane.placements()
-                                    .iter()
-                                    .any(|p| p.start <= b0 && b0 < p.end())
-                            }));
+                    // Any clip in a slot or on the timeline.
+                    let has_clips = track.clips.iter().any(Option::is_some)
+                        || track.lane.as_ref().is_some_and(|lane| !lane.is_empty());
                     let position = |pos: usize| SongPosition {
                         beat: b0 + pos as f64 * per,
                         beats_per_sample: per,
                         playing,
-                        clip_playing,
+                        has_clips,
                     };
                     // Render up to each event, apply it, carry on: so a note that
                     // starts 300 samples into the chunk really starts there.
@@ -1929,6 +1924,74 @@ mod tests {
         shared.send(Command::SetTempo(140.0));
         host.process(&mut [0.0; 64], 2);
         assert_eq!(seen.get(), 140.0, "and when it changes");
+    }
+
+    #[test]
+    fn instruments_hear_the_song_position_and_whether_the_track_has_clips() {
+        use std::sync::{Arc, Mutex};
+        /// Keeps the last position it was given.
+        struct Spy(Arc<Mutex<Option<SongPosition>>>);
+        impl Instrument for Spy {
+            fn name(&self) -> &str {
+                "spy"
+            }
+            fn params(&self) -> &'static [ParamDef] {
+                &[]
+            }
+            fn set_sample_rate(&mut self, _: f32) {}
+            fn note_on(&mut self, _: u8, _: f32) {}
+            fn note_off(&mut self, _: u8) {}
+            fn set_param(&mut self, _: usize, _: f32) {}
+            fn process(&mut self, _: &[f32], out: &mut [f32]) {
+                out.fill(0.0);
+            }
+            fn reset(&mut self) {}
+            fn max_voices(&self) -> usize {
+                1
+            }
+            fn active_voices(&self) -> usize {
+                0
+            }
+            fn set_position(&mut self, p: SongPosition) {
+                *self.0.lock().unwrap() = Some(p);
+            }
+        }
+        let seen = Arc::new(Mutex::new(None));
+        let shared = HostShared::new();
+        let mut host = Host::new(Some(Box::new(Spy(seen.clone()))), shared.clone(), 48_000.0);
+        host.process(&mut [0.0; 128], 2);
+        let p = seen.lock().unwrap().unwrap();
+        assert!(!p.playing && !p.has_clips);
+        shared.send(Command::Play);
+        host.process(&mut [0.0; 128], 2);
+        assert_eq!(seen.lock().unwrap().unwrap().beat, 0.0, "starts on beat 0");
+        host.process(&mut [0.0; 128], 2);
+        let p = seen.lock().unwrap().unwrap();
+        assert!(p.playing && p.beats_per_sample > 0.0);
+        assert!(
+            (p.beat - 64.0 * p.beats_per_sample).abs() < 1e-12,
+            "{}",
+            p.beat
+        );
+        // A clip sitting in a slot (not even playing) counts.
+        shared.send(Command::SetClip {
+            track: 0,
+            slot: 5,
+            clip: Some(Box::new(Clip::Midi(crate::MidiClip::new(
+                "c",
+                4.0,
+                Vec::new(),
+            )))),
+        });
+        host.process(&mut [0.0; 128], 2);
+        assert!(seen.lock().unwrap().unwrap().has_clips);
+        shared.send(Command::SetClip {
+            track: 0,
+            slot: 5,
+            clip: None,
+        });
+        host.process(&mut [0.0; 128], 2);
+        assert!(!seen.lock().unwrap().unwrap().has_clips);
     }
 
     #[test]

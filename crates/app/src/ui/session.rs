@@ -109,6 +109,7 @@ impl DawApp {
         let mut select_track = None;
         let mut remove = None;
         let mut clicked_cell = None;
+        let mut delete_cell = None;
         let mut stop_track = None;
         let mut solo_clicked = None;
         let mut select_return = None;
@@ -119,7 +120,7 @@ impl DawApp {
         let now = ui.input(|i| i.time);
         let flash = (now * 4.0) as i64 % 2 == 0;
 
-        egui::ScrollArea::horizontal().show(ui, |ui| {
+        let grid = egui::ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal_top(|ui| {
                 for (i, t) in self.tracks.iter_mut().enumerate() {
                     t.read_meter(&self.shared, now);
@@ -166,8 +167,17 @@ impl DawApp {
                                         .filter(|r| r.track == t.slot && r.slot == scene)
                                         .map(|r| r.started),
                                 };
-                                if clip_cell(ui, cell, flash).clicked() {
+                                let resp = clip_cell(ui, cell, flash);
+                                if resp.clicked() {
                                     clicked_cell = Some((i, scene));
+                                }
+                                if clip.is_some_and(|c| !c.is_open()) {
+                                    resp.context_menu(|ui| {
+                                        if ui.button("Delete").clicked() {
+                                            delete_cell = Some((i, scene));
+                                            ui.close();
+                                        }
+                                    });
                                 }
                             }
                             // Stop button: flashes while a stop is waiting for the bar.
@@ -341,6 +351,31 @@ impl DawApp {
                 }
             });
         });
+
+        // Which was clicked last, the grid or something else (the piano roll)? Delete
+        // acts on the grid's selected clip only if it was the grid.
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            let pointer = ui.input(|i| i.pointer.interact_pos());
+            self.grid_focused = pointer.is_some_and(|p| grid.inner_rect.contains(p));
+            if self.grid_focused {
+                self.roll.clear_selection();
+            }
+        }
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
+        if !typing
+            && self.grid_focused
+            && ui.input(|i| i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace))
+            && let Some((i, scene)) = self.selected_slot()
+            && self.tracks[i].clips[scene]
+                .as_ref()
+                .is_some_and(|c| !c.is_open())
+        {
+            delete_cell = Some((i, scene));
+        }
+        if let Some((i, scene)) = delete_cell {
+            self.edit_clip(i, scene, None, false);
+            self.clip_message = None;
+        }
 
         if select_return.is_some() {
             self.editing_return = select_return;

@@ -36,6 +36,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
 
 /// The same kit with a drummer: it plays a beat by itself while the song plays
 /// (Style, Density, Complexity...), and "Make clip" writes that beat into a clip.
+/// Once its track has clips, they're in charge (it stops playing by itself).
 pub const DRUMMER_INFO: InstrumentInfo = InstrumentInfo {
     id: "drummer",
     name: "Drummer",
@@ -1361,12 +1362,13 @@ impl Drums {
     }
 
     /// The Drummer: put the hits that fall in the next `n` samples into `pending`
-    /// (sample offset, note, velocity), in order. Returns how many.
+    /// (sample offset, note, velocity), in order. Returns how many. None while the
+    /// song is stopped or the track has clips.
     fn collect_hits(&mut self, n: usize) -> usize {
         let Some(pos) = self.position.take() else {
             return 0;
         };
-        if !self.drummer || !pos.playing || pos.clip_playing || n == 0 {
+        if !self.drummer || !pos.playing || pos.has_clips || n == 0 {
             self.done_until = f64::NEG_INFINITY;
             return 0;
         }
@@ -1578,7 +1580,7 @@ mod tests {
                 beat: start + done as f64 * PER,
                 beats_per_sample: PER,
                 playing: true,
-                clip_playing: false,
+                has_clips: false,
             });
             d.process(&[], chunk);
             done += chunk.len();
@@ -1656,17 +1658,17 @@ mod tests {
     fn the_drummer_is_quiet_when_it_should_be() {
         let mut d = Drums::new(SR, true);
         let mut out = vec![0.0; 48_000];
-        for (playing, clip_playing) in [(false, false), (true, true)] {
+        for (playing, has_clips) in [(false, false), (true, true)] {
             for chunk in out.chunks_mut(512) {
                 d.set_position(SongPosition {
                     beat: 0.0,
                     beats_per_sample: PER,
                     playing,
-                    clip_playing,
+                    has_clips,
                 });
                 d.process(&[], chunk);
             }
-            assert_eq!(peak(&out), 0.0, "playing {playing}, clip {clip_playing}");
+            assert_eq!(peak(&out), 0.0, "playing {playing}, clip {has_clips}");
         }
         // Count-in (negative beats): nothing until beat 0.
         let mut out = drummer(&[], -4.0, 512, (4.0 / PER) as usize - 600);
@@ -1677,7 +1679,7 @@ mod tests {
             beat: 0.0,
             beats_per_sample: PER,
             playing: true,
-            clip_playing: false,
+            has_clips: false,
         });
         kit.process(&[], &mut out);
         assert_eq!(peak(&out), 0.0);

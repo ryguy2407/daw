@@ -122,10 +122,10 @@ pub struct SongPosition {
     pub beats_per_sample: f64,
     /// The transport is running.
     pub playing: bool,
-    /// The track is playing notes from a clip right now (a session clip, or an
-    /// arrangement clip under the playhead): an instrument that plays by itself
-    /// should leave the track to it.
-    pub clip_playing: bool,
+    /// The track has clips (in its session slots or on its arrangement timeline):
+    /// an instrument that plays by itself leaves the track to them, so launching a
+    /// clip plays it and stopping it means silence.
+    pub has_clips: bool,
 }
 
 /// A sound source played by notes.

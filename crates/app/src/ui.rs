@@ -88,6 +88,9 @@ pub struct DawApp {
     current: usize,
     /// The clip slot clicked last: (track slot, scene).
     selected_clip: Option<(usize, usize)>,
+    /// The session grid was clicked last (so Delete deletes the selected clip, not
+    /// notes in the piano roll).
+    grid_focused: bool,
     /// Path typed into the clip panel's "Load MIDI" box.
     midi_path: String,
     /// Problem loading a clip.
@@ -167,6 +170,7 @@ impl DawApp {
             master_meter: Meter::default(),
             current: 0,
             selected_clip: None,
+            grid_focused: false,
             midi_path: String::new(),
             clip_message: None,
             takes: 0,
