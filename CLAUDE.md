@@ -65,8 +65,8 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 
 ### Current state (Arrangement View, milestone 8: steps 1–3 done)
 Drum machine plan (agreed 2026-12, user: both sound sources, both beat routes, Rock/Pop style first):
-(1) synthesised kit `drums` on General MIDI notes ✅ (2) beat generator: style + Density (sparse→dense) ×
-Complexity (simple→complex), accents, ghost notes, fills, humanised timing/velocity (3) the instrument plays
+(1) synthesised kit `drums` on General MIDI notes ✅ (2) beat generator `instruments::groove`: style + Density
+(sparse→dense) × Complexity (simple→complex), accents, ghost notes, fills, humanised timing/velocity ✅ (3) the instrument plays
 the beat in time with the transport (instruments will need the song position, like `Effect::set_position`)
 + a "Make clip" button writing the current beat into a MIDI clip (4) a generic X/Y pad in the app for a pair
 of params (Density × Complexity) (5) sample kits: load a folder of WAVs with velocity layers.
@@ -270,6 +270,16 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   (level/contact/pitch jitter), Dynamics curve, per-piece balance consts (`KICK_GAIN`…), group levels
   ramped per block, `OUT_GAIN` 0.22 (beat peaks ≈ -3 dBFS). Only active pieces are rendered. Presets Studio
   Rock, Big Room, Tight & Dry, Vintage 60s, Jazz.
+  `groove` (pub, beat generator): `Groove{style, density, complexity, fills, humanize, swing, ride, take}`,
+  `generate(&g, bar, &mut Bar)` fills a fixed `Bar` (`MAX_HITS` 96, `Hit{beat 0..4, note, velocity}`, sorted
+  with `sort_unstable_by` = no alloc, audio-thread safe; `render groove` proves it under `assert_no_alloc`).
+  Per-16th style weights (`ROCK_KICK`, `ROCK_GHOST`) vs a density threshold; complexity scales off-beat
+  weights, adds jitter, ghosts, open hats (step 14/6); beats 1 & 3 kick never moved. Dice = splitmix hash
+  of (take, bar, lane, step): any bar generated alone, same every time; simple grooves reuse bar 0's dice
+  (repeat), complex ones get per-bar dice. Phrases 8 bars (4 if fills > 0.5): last bar fills (1 or 2 beats,
+  8ths/16ths down the toms, crescendo), crash on each phrase's beat 1. Density < 0.15 = half time. Swing
+  delays odd 16ths (1 = triplet); humanize = late-only offsets ≤ 0.012 beat + velocity wobble. Only Rock/Pop
+  so far (`STYLE_LABELS`).
   Factory presets live in code; user presets are JSON files (see app `presets.rs`).
 - `app` (binary `daw`): `audio.rs` wraps cpal (`AudioOutput::start(device, make_host)`, `AudioInput::start(device,
   out_rate)` → mono at the output rate into an rtrb ring; `#[ignore]` hardware test pulls a real mic through a Host); lists devices with the host
@@ -354,7 +364,7 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `render audio-loop --input v.wav` (`audio_loop.rs`:
   records 2 bars of input into an audio clip over the Bass clip, checks the take equals the input sample for
   sample, loops it 3x), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
-  lands within half a sample of its beat), `render demo-midi --out x.mid`, drum instruments (`InstrumentInfo.drums`) get `pattern::drum_demo()` (rock beat + fill, ride + ghost notes, side stick, then each drum soft/hard) instead of the melodic demo, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
+  lands within half a sample of its beat), `render groove [--density --complexity --fills --humanize --swing --ride --take --bars --tempo --preset] [--grid] --out` (`groove.rs`: generated beat on the Drums kit + .mid + text drum notation of bar 1 and the first fill; `--grid` = 3×3 sparse/medium/dense × simple/medium/complex), `render demo-midi --out x.mid`, drum instruments (`InstrumentInfo.drums`) get `pattern::drum_demo()` (rock beat + fill, ride + ghost notes, side stick, then each drum soft/hard) instead of the melodic demo, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
   with known pitches, plus `v.mid` chords; `voice.rs`), `render list`,
   `render check file.wav`; writes 32-bit float
   WAV, reads it back, checks silence/NaN/clipping/DC/clicks (`clicks.rs`: second-difference spikes 4x sharper than

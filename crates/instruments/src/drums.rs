@@ -16,7 +16,7 @@
 //! * **Variation**: no two hits are identical (tiny random changes in level, contact
 //!   and pitch), so repeated notes don't sound like a machine gun.
 
-use dsp::{Decay, Mallet, Noise, Resonator, Svf, SvfCoeffs};
+use dsp::{DcBlocker, Decay, Mallet, Noise, Resonator, Svf, SvfCoeffs};
 use engine::{Curve, Instrument, ParamDef, Preset, Unit};
 
 use crate::InstrumentInfo;
@@ -825,6 +825,9 @@ pub struct Drums {
     levels: [Ramp; GROUPS],
     volume: Ramp,
     dice: Noise,
+    /// Every hit pushes the heads one way first, so a busy beat drifts above zero:
+    /// this takes that out (speakers can't play it, and it wastes headroom).
+    dc: DcBlocker,
     /// Samples until the next check for finished pieces.
     check: u32,
 }
@@ -856,6 +859,7 @@ impl Drums {
             levels: [Ramp::new(1.0); GROUPS],
             volume: Ramp::new(1.0),
             dice: Noise::new(97),
+            dc: DcBlocker::new(sample_rate),
             check: 0,
         };
         for (i, p) in PARAMS.iter().enumerate() {
@@ -1040,6 +1044,7 @@ impl Instrument for Drums {
 
     fn set_sample_rate(&mut self, sr: f32) {
         self.sample_rate = sr;
+        self.dc.set_sample_rate(sr);
         self.update_filters();
         self.reset();
     }
@@ -1126,7 +1131,7 @@ impl Instrument for Drums {
         let mut g = vol.current;
         for x in out.iter_mut() {
             g += d;
-            *x *= g * OUT_GAIN;
+            *x = self.dc.tick(*x) * g * OUT_GAIN;
         }
         for r in self.levels.iter_mut().chain([&mut self.volume]) {
             r.current = r.target;
@@ -1156,6 +1161,7 @@ impl Instrument for Drums {
         self.crash.reset();
         self.ride.reset();
         self.bell.reset();
+        self.dc.reset();
     }
 
     fn max_voices(&self) -> usize {

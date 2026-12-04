@@ -9,6 +9,7 @@ mod common;
 mod drums;
 mod epiano;
 mod fm;
+pub mod groove;
 mod subtractive;
 mod vocoder;
 

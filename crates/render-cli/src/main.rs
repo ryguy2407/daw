@@ -18,6 +18,7 @@ mod analysis;
 mod audio_loop;
 mod clicks;
 mod effect;
+mod groove;
 mod pattern;
 mod session;
 mod set;
@@ -101,6 +102,46 @@ enum Command {
         #[arg(long, default_value_t = 48_000)]
         sample_rate: u32,
         /// Output WAV file (or directory, with --preset all).
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// The beat generator on the Drums kit: a WAV plus the same beat as a .mid file.
+    /// With --grid, nine beats from sparse to dense and simple to complex.
+    Groove {
+        /// Sparse (0) to dense (1).
+        #[arg(long, default_value_t = 0.5)]
+        density: f32,
+        /// Simple (0) to complex (1).
+        #[arg(long, default_value_t = 0.3)]
+        complexity: f32,
+        /// No fills (0), a fill every 8 bars (up to 0.5), every 4 bars (above).
+        #[arg(long, default_value_t = 0.5)]
+        fills: f32,
+        /// Tiny timing and velocity differences, like a person (0..1).
+        #[arg(long, default_value_t = 0.5)]
+        humanize: f32,
+        /// Push the off-beat 16ths late (1 = triplet shuffle).
+        #[arg(long, default_value_t = 0.0)]
+        swing: f32,
+        /// Keep time on the ride instead of the hi-hat.
+        #[arg(long)]
+        ride: bool,
+        /// Another take gives different choices with the same settings.
+        #[arg(long, default_value_t = 0)]
+        take: u32,
+        #[arg(long, default_value_t = 8)]
+        bars: u32,
+        #[arg(long, default_value_t = 120.0)]
+        tempo: f64,
+        /// Drums preset.
+        #[arg(long, short)]
+        preset: Option<String>,
+        /// Render the 3x3 grid of density x complexity into the --out directory.
+        #[arg(long)]
+        grid: bool,
+        #[arg(long, default_value_t = 48_000)]
+        sample_rate: u32,
+        /// Output WAV file (or directory, with --grid).
         #[arg(long, short)]
         out: PathBuf,
     },
@@ -305,6 +346,39 @@ fn main() -> ExitCode {
             transpose,
             out,
         } => write_demo_midi(tempo, transpose, &out),
+        Command::Groove {
+            density,
+            complexity,
+            fills,
+            humanize,
+            swing,
+            ride,
+            take,
+            bars,
+            tempo,
+            preset,
+            grid,
+            sample_rate,
+            out,
+        } => {
+            let opts = groove::Options {
+                groove: instruments::groove::Groove {
+                    density: density.clamp(0.0, 1.0),
+                    complexity: complexity.clamp(0.0, 1.0),
+                    fills: fills.clamp(0.0, 1.0),
+                    humanize: humanize.clamp(0.0, 1.0),
+                    swing: swing.clamp(0.0, 1.0),
+                    ride,
+                    take,
+                    ..Default::default()
+                },
+                bars: bars.clamp(1, 256),
+                tempo: tempo.clamp(20.0, 400.0),
+                preset: preset.as_deref(),
+                sample_rate,
+            };
+            groove::render(&opts, grid, &out)
+        }
         Command::TestVoice { sample_rate, out } => write_test_voice(sample_rate, &out),
         Command::Metronome {
             bpm,

@@ -59,6 +59,8 @@ jobs:
         run: cargo run -p render-cli -- instrument epiano --preset all --midi renders/demo.mid --out renders/epiano-${{ runner.os }}
       - name: Render every drum kit preset (its own demo beat) and check them
         run: cargo run -p render-cli -- instrument drums --preset all --out renders/drums-${{ runner.os }}
+      - name: Generate and render the density x complexity grid of beats and check them
+        run: cargo run -p render-cli -- groove --grid --fills 1 --humanize 1 --swing 0.3 --out renders/groove-${{ runner.os }}
 
       # Vocoder: synthetic voice + matching chords, through the 8-bit vocoder.
       - name: Write test voice
