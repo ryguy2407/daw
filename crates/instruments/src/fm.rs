@@ -21,6 +21,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
     create: |sr| Box::new(Fm::new(sr)),
     presets: PRESETS,
     uses_input: false,
+    drums: false,
 };
 
 const MAX_VOICES: usize = 8;

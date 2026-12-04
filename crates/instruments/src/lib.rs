@@ -6,6 +6,7 @@
 use engine::{Instrument, Preset};
 
 mod common;
+mod drums;
 mod epiano;
 mod fm;
 mod subtractive;
@@ -24,11 +25,19 @@ pub struct InstrumentInfo {
     pub presets: &'static [Preset],
     /// Needs audio input (mic, or `render --input`) to make sound, e.g. a vocoder.
     pub uses_input: bool,
+    /// Plays drum sounds on the General MIDI drum notes (36 kick, 38 snare, 42 hi-hat
+    /// ...) rather than pitched notes: demos play it a beat.
+    pub drums: bool,
 }
 
 /// The registry: every built-in instrument.
-pub static INSTRUMENTS: &[InstrumentInfo] =
-    &[subtractive::INFO, fm::INFO, vocoder::INFO, epiano::INFO];
+pub static INSTRUMENTS: &[InstrumentInfo] = &[
+    subtractive::INFO,
+    fm::INFO,
+    vocoder::INFO,
+    epiano::INFO,
+    drums::INFO,
+];
 
 pub fn find(id: &str) -> Option<&'static InstrumentInfo> {
     INSTRUMENTS.iter().find(|i| i.id == id)

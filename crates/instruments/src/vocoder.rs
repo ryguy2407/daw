@@ -35,6 +35,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
     create: |sr| Box::new(Vocoder::new(sr)),
     presets: PRESETS,
     uses_input: true,
+    drums: false,
 };
 
 const MAX_VOICES: usize = 8;

@@ -33,6 +33,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
     create: |sr| Box::new(EPiano::new(sr)),
     presets: PRESETS,
     uses_input: false,
+    drums: false,
 };
 
 const MAX_VOICES: usize = 16;

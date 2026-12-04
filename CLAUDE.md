@@ -64,6 +64,12 @@ No third-party plugin hosting (VST3/CLAP) for now. Instruments and effects are b
 Adjust as needed, but keep **engine and UI separate**, and keep the DSP building blocks reusable.
 
 ### Current state (Arrangement View, milestone 8: steps 1–3 done)
+Drum machine plan (agreed 2026-12, user: both sound sources, both beat routes, Rock/Pop style first):
+(1) synthesised kit `drums` on General MIDI notes ✅ (2) beat generator: style + Density (sparse→dense) ×
+Complexity (simple→complex), accents, ghost notes, fills, humanised timing/velocity (3) the instrument plays
+the beat in time with the transport (instruments will need the song position, like `Effect::set_position`)
++ a "Make clip" button writing the current beat into a MIDI clip (4) a generic X/Y pad in the app for a pair
+of params (Density × Complexity) (5) sample kits: load a folder of WAVs with velocity layers.
 Arrangement plan: (1) engine lanes + PlayFrom + Back to Arrangement, project save/load/export,
 `render project --arrangement` ✅ (2) app Arrangement View: Session/Arrangement switch (Tab), ruler +
 start marker, lanes, move/trim/loop/duplicate/delete clips, right-click insert, "Add scene at the end",
@@ -127,7 +133,7 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   arrives exactly on time: portamento), `FmOperator` (phase-mod sine + averaged feedback), `Noise` (xorshift
   white), `DcBlocker` (10 Hz one-pole HP; FM at integer ratios makes DC), `PitchDetector` (YIN on a
   low-passed, decimated ~12 kHz copy; fixed buffers; estimate every ~5 ms; `None` for silence/noise),
-  `Click` (1 ms fade-in sine blip, metronome), `Resonator` (modal: decaying rotating phasor,
+  `Click` (1 ms fade-in sine blip, metronome), `hit::{Decay, Mallet}` (exp decay-only envelope, `hit` keeps the louder level, `set_time` changes the fall at once = choke; raised-cosine stick push with fixed total push so short contact = brighter), `Resonator` (modal: decaying rotating phasor,
   `set(freq, t60)`, `set_decay` keeps the level, exact `amplitude()`, flushed when silent), `Scale` (12-bit note mask) + `Quantizer` (snap to scale with hysteresis), `StreamResampler` (live linear
   rate conversion), `midi_to_hz`/`hz_to_midi`.
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`,
@@ -254,6 +260,16 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   notes bark; mallet/damper noise via band-passed `Noise`; shared DC blocker, Tone LP, tremolo.
   Same note = re-strike the ringing tine; stealing a different note fades it 3 ms first
   (`pending`). Presets Classic Tine, Barking Tine, Mellow Ballad, Glass Tine, Reed Pop, Reed Grit.
+  `drums` ("Drums", `InstrumentInfo.drums = true`): GM map (`piece_for`: 35/36 kick, 37 side stick,
+  38/40 snare, 41/43 floor, 45/47 mid, 48/50 high tom, 42/44/46 closed/pedal/open hat, 49/52/55/57 crash,
+  51/59 ride, 53 bell); note-offs ignored. `Modal` (≤ 8 `Resonator`s struck by a `Mallet`, round-head mode
+  ratios `HEAD_RATIOS`, pitch `bend` settling, retuned every 16 samples) for kick (+ filtered click), snare
+  (+ wires/crack noise through HP 1.5 kHz + velocity LP), side stick, 3 toms, ride bell; `HiHat` (one
+  `Decay` for all three hits = choke, noise HP/LP wash + 6 noise-driven metallic resonators); `Cymbal`
+  (12 jittered log-spaced modes, wash + burst noise, high cut darkening as it rings). Per-hit Variation
+  (level/contact/pitch jitter), Dynamics curve, per-piece balance consts (`KICK_GAIN`…), group levels
+  ramped per block, `OUT_GAIN` 0.22 (beat peaks ≈ -3 dBFS). Only active pieces are rendered. Presets Studio
+  Rock, Big Room, Tight & Dry, Vintage 60s, Jazz.
   Factory presets live in code; user presets are JSON files (see app `presets.rs`).
 - `app` (binary `daw`): `audio.rs` wraps cpal (`AudioOutput::start(device, make_host)`, `AudioInput::start(device,
   out_rate)` → mono at the output rate into an rtrb ring; `#[ignore]` hardware test pulls a real mic through a Host); lists devices with the host
@@ -338,7 +354,7 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `render audio-loop --input v.wav` (`audio_loop.rs`:
   records 2 bars of input into an audio clip over the Bass clip, checks the take equals the input sample for
   sample, loops it 3x), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
-  lands within half a sample of its beat), `render demo-midi --out x.mid`, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
+  lands within half a sample of its beat), `render demo-midi --out x.mid`, drum instruments (`InstrumentInfo.drums`) get `pattern::drum_demo()` (rock beat + fill, ride + ghost notes, side stick, then each drum soft/hard) instead of the melodic demo, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
   with known pitches, plus `v.mid` chords; `voice.rs`), `render list`,
   `render check file.wav`; writes 32-bit float
   WAV, reads it back, checks silence/NaN/clipping/DC/clicks (`clicks.rs`: second-difference spikes 4x sharper than

@@ -250,7 +250,13 @@ fn main() -> ExitCode {
             tail,
             sample_rate,
             out,
-        } => load_song(midi.as_deref(), transpose, tempo).and_then(|song| {
+        } => load_song(
+            midi.as_deref(),
+            transpose,
+            tempo,
+            instruments::find(&id).is_some_and(|i| i.drums),
+        )
+        .and_then(|song| {
             let input = match input {
                 Some(path) => load_input(&path, sample_rate)?,
                 None => Vec::new(),
@@ -272,7 +278,7 @@ fn main() -> ExitCode {
             tail,
             sample_rate,
             out,
-        } => load_song(midi.as_deref(), transpose, None).and_then(|song| {
+        } => load_song(midi.as_deref(), transpose, None, false).and_then(|song| {
             let input = match input {
                 Some(path) => load_input(&path, sample_rate)?,
                 None => Vec::new(),
@@ -470,10 +476,20 @@ fn render_metronome(
     Ok(check_file(out, true)? && timing_ok)
 }
 
-/// What to play: the MIDI file if given, otherwise the demo pattern.
-fn load_song(midi: Option<&Path>, transpose: i32, tempo: Option<f64>) -> Result<Song, String> {
+/// What to play: the MIDI file if given, otherwise the demo pattern (a beat, for
+/// `drums`).
+fn load_song(
+    midi: Option<&Path>,
+    transpose: i32,
+    tempo: Option<f64>,
+    drums: bool,
+) -> Result<Song, String> {
     let Some(path) = midi else {
-        let notes = pattern::demo(transpose);
+        let notes = if drums {
+            pattern::drum_demo()
+        } else {
+            pattern::demo(transpose)
+        };
         return Ok(Song::from_pattern(&notes, tempo.unwrap_or(120.0)));
     };
     if tempo.is_some() {

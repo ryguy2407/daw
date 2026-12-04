@@ -14,6 +14,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
     create: |sr| Box::new(Subtractive::new(sr)),
     presets: PRESETS,
     uses_input: false,
+    drums: false,
 };
 
 const MAX_VOICES: usize = 8;
