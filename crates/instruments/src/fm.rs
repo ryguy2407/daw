@@ -28,6 +28,8 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
 };
 
 const MAX_VOICES: usize = 8;
+/// How long a re-struck voice takes to glide to its new velocity.
+const VELOCITY_MS: f32 = 3.0;
 const VOICE_GAIN: f32 = 0.3;
 /// Vibrato fades in over this long after a note starts, like a singer or whistler.
 const VIBRATO_FADE_MS: f32 = 400.0;
@@ -298,7 +300,9 @@ static PRESETS: &[Preset] = &[
 
 struct Voice {
     note: u8,
-    velocity: f32,
+    /// Glides (`VELOCITY_MS`) when a sounding voice is struck again, so a softer
+    /// re-strike doesn't step the level down (a click).
+    velocity: Smoother,
     age: u64,
     /// Current pitch in semitones (MIDI note number); glides toward the played note.
     pitch: Glide,
@@ -316,7 +320,7 @@ impl Voice {
     fn new(sr: f32) -> Self {
         Self {
             note: 0,
-            velocity: 0.0,
+            velocity: Smoother::new(0.0, VELOCITY_MS, sr),
             age: 0,
             pitch: Glide::new(60.0),
             carrier: FmOperator::new(sr),
@@ -410,6 +414,7 @@ impl Instrument for Fm {
             v.carrier.set_sample_rate(sr);
             v.modulator.set_sample_rate(sr);
             v.amp.set_sample_rate(sr);
+            v.velocity.set_sample_rate(sr);
             v.fm_env.set_sample_rate(sr);
             v.pitch_env.set_sample_rate(sr);
         }
@@ -460,7 +465,12 @@ impl Instrument for Fm {
         // A stolen voice glides from wherever its pitch is now (or jumps, if Glide is 0).
         v.pitch.set_target(note as f32);
         v.note = note;
-        v.velocity = velocity.clamp(0.0, 1.0);
+        let velocity = velocity.clamp(0.0, 1.0);
+        if v.amp.is_active() {
+            v.velocity.set_target(velocity);
+        } else {
+            v.velocity.snap(velocity);
+        }
         v.age = age;
         v.amp.note_on();
         v.fm_env.note_on();
@@ -524,13 +534,14 @@ impl Instrument for Fm {
                     continue;
                 }
                 v.vibrato_fade = (v.vibrato_fade + fade_step).min(1.0);
+                let vel = v.velocity.tick();
                 let pitch = v.pitch.tick()
                     + octave
                     + bend * v.pitch_env.tick()
                     + vibrato * v.vibrato_fade * lfo;
                 let freq = midi_to_hz(pitch);
                 // Harder hits are brighter as well as louder.
-                let idx = index * v.fm_env.tick() * (0.4 + 0.6 * v.velocity);
+                let idx = index * v.fm_env.tick() * (0.4 + 0.6 * vel);
                 let m = v.modulator.tick(freq * ratio, 0.0, feedback);
                 let tone = v.carrier.tick(freq, idx * m, 0.0);
                 let air = if breath > 0.0 {
@@ -538,7 +549,7 @@ impl Instrument for Fm {
                 } else {
                     0.0
                 };
-                let vel_gain = 0.2 + 0.8 * v.velocity;
+                let vel_gain = 0.2 + 0.8 * vel;
                 mix += (tone + air) * v.amp.tick() * vel_gain;
                 if !v.amp.is_active() {
                     v.breath.reset(); // finished: no lingering filter state (denormals)

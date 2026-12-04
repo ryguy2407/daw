@@ -71,6 +71,12 @@ jobs:
           for style in roots rock fifth octaves push walking gallop arpeggio; do
             cargo run -p render-cli -- chords --preset andalusian --key A --rhythm strum --bassline $style --movement 0.7 --out renders/bass-${{ runner.os }}/$style.wav
           done
+      - name: Render every melody style over chords and bass (melody + mix) and check them
+        shell: bash
+        run: |
+          for style in pop lyrical western folk riff; do
+            cargo run -p render-cli -- chords --preset canon --key D --rhythm fingerpick --bassline walking --melody $style --density 0.8 --leaps 0.6 --out renders/melody-${{ runner.os }}/$style.wav
+          done
       - name: Make the demo sample kit (SFZ + 24-bit WAVs) and play it with the Drummer
         run: |
           cargo run -p render-cli -- demo-kit --out renders/kit-${{ runner.os }}

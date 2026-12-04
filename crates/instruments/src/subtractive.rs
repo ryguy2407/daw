@@ -21,6 +21,8 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
 };
 
 const MAX_VOICES: usize = 8;
+/// How long a re-struck voice takes to glide to its new velocity.
+const VELOCITY_MS: f32 = 3.0;
 /// Per-voice level. Leaves headroom for chords at typical volumes; the volume knob
 /// covers the rest.
 const VOICE_GAIN: f32 = 0.3;
@@ -209,7 +211,9 @@ struct Voice {
     note: u8,
     /// Note frequency in Hz, worked out once at note-on rather than every sample.
     freq: f32,
-    velocity: f32,
+    /// Glides (`VELOCITY_MS`) when a sounding voice is struck again, so a softer
+    /// re-strike doesn't step the level down (a click).
+    velocity: Smoother,
     /// Higher = started more recently (used to pick which voice to steal).
     age: u64,
     osc1: BlepOsc,
@@ -224,7 +228,7 @@ impl Voice {
         Self {
             note: 0,
             freq: 0.0,
-            velocity: 0.0,
+            velocity: Smoother::new(0.0, VELOCITY_MS, sr),
             age: 0,
             osc1: BlepOsc::new(sr),
             osc2: BlepOsc::new(sr),
@@ -312,6 +316,7 @@ impl Instrument for Subtractive {
             v.osc1.set_sample_rate(sr);
             v.osc2.set_sample_rate(sr);
             v.amp.set_sample_rate(sr);
+            v.velocity.set_sample_rate(sr);
             v.fenv.set_sample_rate(sr);
         }
         self.cutoff_oct.set_sample_rate(sr);
@@ -334,7 +339,12 @@ impl Instrument for Subtractive {
         }
         voice.note = note;
         voice.freq = midi_to_hz(note as f32);
-        voice.velocity = velocity.clamp(0.0, 1.0);
+        let velocity = velocity.clamp(0.0, 1.0);
+        if voice.amp.is_active() {
+            voice.velocity.set_target(velocity);
+        } else {
+            voice.velocity.snap(velocity);
+        }
         voice.age = age;
         voice.amp.note_on();
         voice.fenv.note_on();
@@ -388,14 +398,15 @@ impl Instrument for Subtractive {
                     continue;
                 }
                 let freq = v.freq;
+                let vel = v.velocity.tick();
                 let osc = (v.osc1.tick(freq / spread, wave)
                     + osc2_mix * v.osc2.tick(freq * spread, wave))
                     * osc_norm;
                 // Harder hits open the filter further, like most real synths.
-                let env_oct = fenv_amount * v.fenv.tick() * (0.5 + 0.5 * v.velocity);
+                let env_oct = fenv_amount * v.fenv.tick() * (0.5 + 0.5 * vel);
                 let cutoff = 2f32.powf(base_oct + env_oct);
                 let filtered = v.filter.lowpass(osc, cutoff, resonance, sr);
-                let vel_gain = 0.2 + 0.8 * v.velocity;
+                let vel_gain = 0.2 + 0.8 * vel;
                 mix += filtered * v.amp.tick() * vel_gain;
                 if !v.amp.is_active() {
                     v.filter.reset(); // voice finished: clear state so it can't decay into denormals

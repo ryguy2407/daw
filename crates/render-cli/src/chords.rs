@@ -1,11 +1,13 @@
 //! `render chords`: a Songwriter progression (preset, key, rhythm, voicing) played
 //! on an instrument, plus the same clip as a MIDI file. `--preset all` renders
-//! every preset progression into a directory.
+//! every preset progression into a directory. `--bassline` and `--melody` add those
+//! parts (each its own WAV) and a mix of everything.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use songwriter::bass::{self, BASS_STYLES, BassSettings, BassStyle};
 use songwriter::chords::{self, PRESETS, RHYTHMS, Rhythm};
+use songwriter::melody::{self, MELODY_STYLES, MelodySettings, MelodyStyle};
 use songwriter::theory::{Inversion, KEY_NAMES, Key, SCALES, Scale, Voicing};
 
 use crate::pattern::Note;
@@ -30,6 +32,13 @@ pub struct Options<'a> {
     pub take: u32,
     pub bass_instrument: &'a str,
     pub bass_sound: Option<&'a str>,
+    /// Also a melody in this style (`<out>-melody.wav` and `<out>-mix.wav`).
+    pub melody: Option<&'a str>,
+    pub density: f32,
+    pub leaps: f32,
+    pub melody_center: u8,
+    pub melody_instrument: &'a str,
+    pub melody_sound: Option<&'a str>,
 }
 
 fn slug(s: &str) -> String {
@@ -70,6 +79,30 @@ fn find_bass_style(name: &str) -> Result<BassStyle, String> {
                 names.join(", ")
             )
         })
+}
+
+fn find_melody_style(name: &str) -> Result<MelodyStyle, String> {
+    MELODY_STYLES
+        .iter()
+        .copied()
+        .find(|m| slug(m.name()).contains(&slug(name)))
+        .ok_or_else(|| {
+            let names: Vec<_> = MELODY_STYLES.iter().map(|m| m.name()).collect();
+            format!(
+                "unknown melody style '{name}'. Available: {}",
+                names.join(", ")
+            )
+        })
+}
+
+/// "C4 E4 G4" for a clip's notes.
+fn note_names(key: Key, clip: &engine::MidiClip) -> String {
+    let names: Vec<_> = clip
+        .notes()
+        .iter()
+        .map(|n| format!("{}{}", key.note_name(n.note % 12), n.note as i32 / 12 - 1))
+        .collect();
+    names.join(" ")
 }
 
 /// The clip's notes repeated `repeats` times.
@@ -114,16 +147,20 @@ fn render_part(
     crate::render_instrument(instrument, sound, &render, out)
 }
 
-/// Sum two mono WAVs into `out` and check it.
-fn mix(a: &Path, b: &Path, out: &Path, sample_rate: u32) -> Result<bool, String> {
-    let (x, _, _) = engine::wav::read(a)?;
-    let (y, _, _) = engine::wav::read(b)?;
-    let n = x.len().max(y.len());
-    let sum: Vec<f32> = (0..n)
-        .map(|i| x.get(i).copied().unwrap_or(0.0) + y.get(i).copied().unwrap_or(0.0))
-        .collect();
+/// Sum mono WAVs into `out` and check it.
+fn mix(parts: &[PathBuf], out: &Path, sample_rate: u32) -> Result<bool, String> {
+    let mut sum: Vec<f32> = Vec::new();
+    for part in parts {
+        let (x, _, _) = engine::wav::read(part)?;
+        if sum.len() < x.len() {
+            sum.resize(x.len(), 0.0);
+        }
+        for (s, v) in sum.iter_mut().zip(x) {
+            *s += v;
+        }
+    }
     crate::write_wav(out, &sum, 1, sample_rate)?;
-    println!("Wrote {} (chords + bass)", out.display());
+    println!("Wrote {} (all parts)", out.display());
     crate::check_file(out, true)
 }
 
@@ -210,6 +247,10 @@ fn render_one(opts: &Options, out: &Path) -> Result<bool, String> {
     }
     let notes = repeated(&clip, opts.repeats);
     let mut ok = render_part(&notes, opts.instrument, opts.sound, opts, out)?;
+    let stem = out
+        .file_stem()
+        .map_or("chords".into(), |s| s.to_string_lossy().into_owned());
+    let mut parts = vec![out.to_path_buf()];
     if let Some(style) = opts.bassline {
         let settings = BassSettings {
             style: find_bass_style(style)?,
@@ -218,20 +259,12 @@ fn render_one(opts: &Options, out: &Path) -> Result<bool, String> {
             ..BassSettings::default()
         };
         let line = bass::make_clip(key, &progression, &settings);
-        let names: Vec<_> = line
-            .notes()
-            .iter()
-            .map(|n| format!("{}{}", key.note_name(n.note % 12), n.note as i32 / 12 - 1))
-            .collect();
         println!(
             "{} ({}): {}",
             line.name,
             settings.style.name(),
-            names.join(" ")
+            note_names(key, &line)
         );
-        let stem = out
-            .file_stem()
-            .map_or("chords".into(), |s| s.to_string_lossy().into_owned());
         let bass_out = out.with_file_name(format!("{stem}-bass.wav"));
         ok &= render_part(
             &repeated(&line, opts.repeats),
@@ -240,9 +273,36 @@ fn render_one(opts: &Options, out: &Path) -> Result<bool, String> {
             opts,
             &bass_out,
         )?;
+        parts.push(bass_out);
+    }
+    if let Some(style) = opts.melody {
+        let settings = MelodySettings {
+            style: find_melody_style(style)?,
+            density: opts.density.clamp(0.0, 1.0),
+            leaps: opts.leaps.clamp(0.0, 1.0),
+            center: opts.melody_center,
+            take: opts.take,
+        };
+        let tune = melody::make_clip(key, &progression, &settings);
+        println!(
+            "{} ({}): {}",
+            tune.name,
+            settings.style.name(),
+            note_names(key, &tune)
+        );
+        let melody_out = out.with_file_name(format!("{stem}-melody.wav"));
+        ok &= render_part(
+            &repeated(&tune, opts.repeats),
+            opts.melody_instrument,
+            opts.melody_sound,
+            opts,
+            &melody_out,
+        )?;
+        parts.push(melody_out);
+    }
+    if parts.len() > 1 {
         ok &= mix(
-            out,
-            &bass_out,
+            &parts,
             &out.with_file_name(format!("{stem}-mix.wav")),
             opts.sample_rate,
         )?;

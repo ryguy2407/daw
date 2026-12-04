@@ -1,13 +1,15 @@
 //! The Songwriter panel: pick a key, try chords from a palette of pads (press to hear
 //! them on the selected track), build a progression or start from a preset, choose
 //! a rhythm and voicing, then "Make clip" writes it into a slot of a track. A
-//! bassline that follows the progression goes to another track the same way. The
+//! bassline and a melody that follow the progression go to other tracks the same
+//! way. The
 //! theory and generators live in the `songwriter` crate.
 
 use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, StrokeKind, vec2};
 use engine::{Command, HostShared, MidiClip};
 use songwriter::bass::{self, BASS_STYLES, BassSettings};
 use songwriter::chords::{self, PRESETS, ProgChord, RHYTHMS, Rhythm, STYLES};
+use songwriter::melody::{self, MELODY_STYLES, MelodySettings};
 use songwriter::theory::{
     Chord, Function, Inversion, KEY_NAMES, Key, QUALITIES, SCALES, Voicing, voice,
 };
@@ -35,9 +37,11 @@ pub struct SongwriterPanel {
     sounding: Vec<u8>,
     held: Option<Held>,
     bass: BassSettings,
+    melody: MelodySettings,
     /// Which track (engine slot) each part's clip goes to; None = the selected one.
     chords_to: Option<usize>,
     bass_to: Option<usize>,
+    melody_to: Option<usize>,
 }
 
 /// A track a part can be written to.
@@ -74,8 +78,10 @@ impl Default for SongwriterPanel {
             sounding: Vec::new(),
             held: None,
             bass: BassSettings::default(),
+            melody: MelodySettings::default(),
             chords_to: None,
             bass_to: None,
+            melody_to: None,
         }
     }
 }
@@ -126,6 +132,10 @@ impl SongwriterPanel {
         });
         ui.add_space(8.0);
         if let Some(m) = self.bass_row(ui, tracks, enabled) {
+            made = Some(m);
+        }
+        ui.add_space(4.0);
+        if let Some(m) = self.melody_row(ui, tracks, enabled) {
             made = Some(m);
         }
         self.audition(held, shared);
@@ -190,6 +200,74 @@ impl SongwriterPanel {
                 });
             }
             target_picker(ui, "sw-bass-to", &mut self.bass_to, tracks);
+        });
+        made
+    }
+
+    /// Melody: style, notes (density), leaps, octave, take, and its Make button.
+    fn melody_row(&mut self, ui: &mut egui::Ui, tracks: &[Target], enabled: bool) -> Option<Made> {
+        let mut made = None;
+        ui.horizontal_wrapped(|ui| {
+            let m = &mut self.melody;
+            ui.add_sized(
+                vec2(62.0, 20.0),
+                egui::Label::new(egui::RichText::new("Melody").weak()),
+            );
+            egui::ComboBox::from_id_salt("sw-melody-style")
+                .selected_text(m.style.name())
+                .show_ui(ui, |ui| {
+                    for st in MELODY_STYLES {
+                        ui.selectable_value(&mut m.style, st, st.name())
+                            .on_hover_text(st.description());
+                    }
+                });
+            ui.label("Notes:");
+            ui.add(
+                egui::Slider::new(&mut m.density, 0.0..=1.0)
+                    .show_value(false)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            )
+            .on_hover_text("Left: few, long notes. Right: busy");
+            ui.label("Leaps:");
+            ui.add(
+                egui::Slider::new(&mut m.leaps, 0.0..=1.0)
+                    .show_value(false)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            )
+            .on_hover_text("Left: smooth steps. Right: wide jumps (4ths, 5ths, octaves)");
+            if ui.small_button("−").on_hover_text("Octave down").clicked() {
+                m.center = m.center.saturating_sub(12).max(48);
+            }
+            ui.label(format!("around C{}", m.center as i32 / 12 - 1));
+            if ui.small_button("+").on_hover_text("Octave up").clicked() {
+                m.center = (m.center + 12).min(96);
+            }
+            ui.label("Take:");
+            if ui.small_button("◀").clicked() {
+                m.take = m.take.saturating_sub(1);
+            }
+            ui.label(format!("{}", m.take + 1));
+            if ui
+                .small_button("▶")
+                .on_hover_text("Another take: a different tune with the same settings")
+                .clicked()
+            {
+                m.take += 1;
+            }
+            if ui
+                .add_enabled(enabled, egui::Button::new("Make melody clip"))
+                .on_hover_text(
+                    "Write a melody over the progression into a clip slot: chord notes \
+                     on the strong beats, phrases that repeat and answer",
+                )
+                .clicked()
+            {
+                made = Some(Made {
+                    slot: self.melody_to,
+                    clip: melody::make_clip(self.key, &self.progression, &self.melody),
+                });
+            }
+            target_picker(ui, "sw-melody-to", &mut self.melody_to, tracks);
         });
         made
     }

@@ -67,7 +67,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (Arrangement View, milestone 8: steps 1–3 done)
 Songwriter plan (agreed 2026-12, user: a Songwriter panel that writes clips onto tracks (not self-playing
 instruments); styles Pop/Rock, Cinematic/Western, Folk; chords first): (1) theory core + (2) chords ✅
-(3) bassline generator ✅ (4) melody generator. Not saved in sets yet.
+(3) bassline generator ✅ (4) melody generator ✅. The plan is done. Not saved in sets yet.
 `songwriter` crate: `theory` (`Scale` (Major, Minor, HarmonicMinor, Dorian, Mixolydian, Phrygian,
 PhrygianDominant; `steps`, `is_minor`), `Key{tonic pc, scale}` (`diatonic(sevenths)` by stacking thirds,
 `borrowed()` (common outside chords per major/minor), `chord_name` (flats/sharps from the key signature;
@@ -89,7 +89,22 @@ movement 0..1, low (default 28 = E1), take}`; `roots` = each root nearest the la
 last note, from the side the line is on; `walk` (beats 2–3: far = scale steps toward the next root, near
 = chord tones up / third + step above root down); movement = off-beat roots → fifth/octave, last note
 before a change → approach, sparse styles get an eighth pick-up; dice = splitmix of (take, chord, hit);
-the last chord leads back into the first; clip "Bass C-G-Am-F"). Tests: root on every change, range,
+the last chord leads back into the first; a pick-up never repeats the note before it (re-striking
+clicked; a root a semitone below the next comes from the other side); clip "Bass C-G-Am-F") and
+`melody` (`MelodyStyle` ×5 (PopHook, Lyrical, Western, Folk, Riff) → private `Feel{weights per eighth,
+sixteenths, pentatonic, leap chance + size, repeat, form [Part; 4], register, span, legato, max_hold}`;
+`MelodySettings{style, density, leaps, center (72 = C5), take}`; `Part::{A, B, Variation (A, last 2
+notes fresh), Cadence (≤ 3 notes in the first half, then a long one + 0.5/1 beat breath)}`, 4-bar
+forms (A B A Cad; Pop A A B Cad; Riff A A A Var), the clip's last bar is form[3]; rhythm dice seeded per
+part so repeats share rhythm; onset if dice < weight·(0.35 + 1.1·density); pitches: strong (beats 1/3,
+≥ 0.95 beat, chord change, ending) = chord tones (`chord_tones`, power = root+5th), weak = `local_scale`
+(key scale, pentatonic drops 4/7 or 2/6 when the 2nd is a whole tone; scale notes a semitone from an
+out-of-key chord tone make way for it); a part's first appearance records its shape (first note + scale
+steps, `steps_between`), repeats replay it with `move_steps` then snap (`nearest`): a sequence; free
+notes: direction pulled to the centre + phrase lean, leaps then a step back, repeats on weak notes; the
+last note = key note if the chord has it, else the chord root; a note held into a chord it doesn't fit
+is cut and resolves to that chord's nearest tone; clip "Melody C-G-Am-F"). Tests: monophonic, in range,
+notes in key or chord, strong = chord tones, A repeats its rhythm, ends home, density/takes. Tests: root on every change, range,
 chord tones only at 0 movement, walking lands within 2 semitones, takes repeat/differ.
 Drum machine plan (agreed 2026-12, user: both sound sources, both beat routes, Rock/Pop style first):
 (1) synthesised kit `drums` on General MIDI notes ✅ (2) beat generator `instruments::groove`: style + Density
@@ -267,7 +282,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `wav::write` (moved from render-cli).
 - `instruments`: registry `INSTRUMENTS: &[InstrumentInfo]` (id, name, description, `create`, presets).
   New instrument = new file with `pub const INFO` + `mod x;` + one entry. `subtractive`: 8 voices,
-  2 detuned osc → SVF with filter env → amp ADSR; voice steal = retrigger in place (phase/filter/level continuous).
+  2 detuned osc → SVF with filter env → amp ADSR; voice steal = retrigger in place (phase/filter/level continuous;
+  velocity is a per-voice `Smoother` (`VELOCITY_MS` 3) set_target on a sounding voice, snap on a fresh one —
+  a softer re-strike of a ringing note stepped the level = click; `fm` does the same).
   `fm` ("FM Western"): 2-op FM (ratio, index + index env whose attack follows amp attack so stolen voices
   don't click, mod feedback), octave, pitch-bend env, glide, shared LFO → delayed vibrato + tremolo, breath
   (noise → band-pass at pitch), DC blocker on the mix. Presets: Whistle, Baritone Twang, Tremolo Twang,
@@ -409,8 +426,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   for in-key and borrowed chords: pressing auditions live NoteOn/Off on the selected track (`audition`
   diffs the held pad each frame; `release` when the tab isn't shown), click adds (or replaces the
   selected step); progression strip (width ∝ beats, click selects) + editor (beats ±, type, ◀ ▶ ✕);
-  Bass row: style, Movement slider, octave ("from E1"), Take ◀ ▶, Make bass clip. Each part has a
-  `target_picker` ("to: Selected track | Track N (instrument)", `chords_to`/`bass_to` engine slots,
+  Bass row: style, Movement slider, octave ("from E1"), Take ◀ ▶, Make bass clip; Melody row: style,
+  Notes, Leaps, octave ("around C5"), Take, Make melody clip. Each part has a
+  `target_picker` ("to: Selected track | Track N (instrument)", `chords_to`/`bass_to`/`melody_to` engine slots,
   removed → selected) and returns `Made{slot, clip}` → `place_made_clip`, which uses the selected
   scene when this track's slot there is empty (so chords then bass line up in one scene)). `xy_pad.rs`
   (pad widget: click/drag sets both params via `from_normalized`, up = high, double-click = defaults,
@@ -445,8 +463,10 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
 sampled into `Demo Kit.sfz` + `samples/*.wav`, 24-bit stereo 44.1 kHz, 3 velocity layers × 2 round robins,
 hat choke; exercises the whole kit path), `render instrument drums|drummer --kit x.sfz`, `render chords [--preset P|all --key --scale --rhythm
 --instrument --sound --center --open --bass --repeats --tempo] [--bassline STYLE --movement --take
---bass-instrument --bass-sound (default subtractive "Fat Bass")] --out` (with a bassline also
-`<out>-bass.wav` + `<out>-mix.wav`, all checked) (`chords.rs`: prints chords,
+--bass-instrument --bass-sound (default subtractive "Fat Bass")] [--melody STYLE --density --leaps
+--melody-center --melody-instrument --melody-sound (default fm "Whistle"); --take is shared] --out`
+(with a bassline/melody also `<out>-bass.wav` / `<out>-melody.wav` + `<out>-mix.wav` of all parts,
+all checked; CI renders every bass and melody style) (`chords.rs`: prints chords,
 numerals and voicings, writes .mid + WAV via `render_instrument`; CI renders all presets), drum instruments (`InstrumentInfo.drums`) get `pattern::drum_demo()` (rock beat + fill, ride + ghost notes, side stick, then each drum soft/hard) instead of the melodic demo, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
   with known pitches, plus `v.mid` chords; `voice.rs`), `render list`,
   `render check file.wav`; writes 32-bit float

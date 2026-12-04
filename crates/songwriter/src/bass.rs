@@ -169,7 +169,7 @@ fn pattern(style: BassStyle) -> Vec<Hit> {
 
 /// Deterministic dice 0..1 from (take, chord, hit): the same settings always give
 /// the same line, and any part can be worked out on its own.
-fn dice(take: u32, chord: usize, hit: usize, salt: u64) -> f32 {
+pub(crate) fn dice(take: u32, chord: usize, hit: usize, salt: u64) -> f32 {
     let mut x = (take as u64) << 40 ^ (chord as u64) << 20 ^ hit as u64 ^ salt << 56;
     // splitmix64
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -297,6 +297,10 @@ pub fn make_clip(key: Key, progression: &[ProgChord], s: &BassSettings) -> MidiC
             // Don't repeat the note before: a chromatic step instead.
             lead_in = next_root + if from_above { 1 } else { -1 };
         }
+        if lead_in == root {
+            // A root a semitone from the next one (E to F): come from the other side.
+            lead_in = approach(key, next_root, !from_above);
+        }
         // (The last chord leads back into the first: the clip loops.)
         let changes = progression.len() > 1;
         let mut bar = 0.0;
@@ -357,10 +361,15 @@ pub fn make_clip(key: Key, progression: &[ProgChord], s: &BassSettings) -> MidiC
             {
                 last.length = (at - last.start).max(0.1);
             }
+            // It must lead somewhere: not the note it follows.
+            let mut pick = lead_in;
+            if notes.last().is_some_and(|n| n.note as i32 == pick) {
+                pick = approach(key, next_root, !from_above);
+            }
             notes.push(ClipNote {
                 start: at,
                 length: 0.45,
-                note: lead_in.clamp(0, 127) as u8,
+                note: pick.clamp(0, 127) as u8,
                 velocity: 0.68,
             });
         }
@@ -500,6 +509,32 @@ mod tests {
             make_clip(key, &prog, &s).notes(),
             make_clip(key, &prog, &other).notes()
         );
+    }
+
+    /// A pick-up note leads somewhere: never the note it follows (that re-strike
+    /// clicked), even when the next root is a semitone up (Em to F).
+    #[test]
+    fn pick_ups_never_repeat_the_note_before() {
+        for preset in PRESETS {
+            let key = Key::new(4, preset.scale);
+            let prog = preset.progression();
+            for style in [BassStyle::Roots, BassStyle::RootFifth, BassStyle::PopPush] {
+                for take in 0..4 {
+                    let s = BassSettings {
+                        style,
+                        movement: 1.0,
+                        take,
+                        ..Default::default()
+                    };
+                    let clip = make_clip(key, &prog, &s);
+                    for w in clip.notes().windows(2) {
+                        if w[1].start.fract() != 0.0 && w[1].length < 0.5 {
+                            assert_ne!(w[0].note, w[1].note, "{} {style:?} {w:?}", preset.name);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

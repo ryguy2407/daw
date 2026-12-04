@@ -315,6 +315,24 @@ enum Command {
         bass_instrument: String,
         #[arg(long, default_value = "Fat Bass")]
         bass_sound: String,
+        /// Also a melody in this style (part of its name: pop, lyrical, western,
+        /// folk, riff): writes <out>-melody.wav and <out>-mix.wav. Uses --take too.
+        #[arg(long)]
+        melody: Option<String>,
+        /// Melody notes: 0 = few, long notes .. 1 = busy.
+        #[arg(long, default_value_t = 0.5)]
+        density: f32,
+        /// Melody leaps: 0 = smooth steps .. 1 = many wide leaps.
+        #[arg(long, default_value_t = 0.3)]
+        leaps: f32,
+        /// MIDI note in the middle of the melody's range (72 = C5).
+        #[arg(long, default_value_t = 72)]
+        melody_center: u8,
+        /// Instrument and preset for the melody.
+        #[arg(long, default_value = "fm")]
+        melody_instrument: String,
+        #[arg(long, default_value = "Whistle")]
+        melody_sound: String,
         #[arg(long, default_value_t = 100.0)]
         tempo: f64,
         #[arg(long, default_value_t = 48_000)]
@@ -445,6 +463,12 @@ fn main() -> ExitCode {
             take,
             bass_instrument,
             bass_sound,
+            melody,
+            density,
+            leaps,
+            melody_center,
+            melody_instrument,
+            melody_sound,
             tempo,
             sample_rate,
             out,
@@ -467,6 +491,12 @@ fn main() -> ExitCode {
                 take,
                 bass_instrument: &bass_instrument,
                 bass_sound: Some(&bass_sound),
+                melody: melody.as_deref(),
+                density,
+                leaps,
+                melody_center: melody_center.clamp(48, 96),
+                melody_instrument: &melody_instrument,
+                melody_sound: Some(&melody_sound),
             },
             &out,
         ),
