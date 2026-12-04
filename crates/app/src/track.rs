@@ -13,6 +13,7 @@ use crate::knob::knob;
 use crate::meter::Meter;
 use crate::platform;
 use crate::presets::{self, UserPreset};
+use crate::xy_pad;
 
 /// Which preset is loaded: a built-in one or one saved to disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -507,18 +508,53 @@ impl TrackUi {
         // Knobs are generated from the instrument's parameter list. They wrap onto new
         // rows as the window narrows, which suits tiling window managers.
         let params = self.params;
+        let index = |key: &str| params.iter().position(|p| p.key == key);
+        let mut changed: Vec<usize> = Vec::new();
+        // An X/Y pad first (with its knobs beside it), if the instrument has one.
+        let mut on_pad: Vec<usize> = Vec::new();
+        if let Some(pad) = &self.instrument.xy_pad
+            && let (Some(xi), Some(yi)) = (index(pad.x), index(pad.y))
+        {
+            let beside: Vec<usize> = pad.beside.iter().filter_map(|k| index(k)).collect();
+            on_pad.extend([xi, yi]);
+            on_pad.extend(&beside);
+            ui.horizontal_top(|ui| {
+                let (mut x, mut y) = (self.values[xi], self.values[yi]);
+                if xy_pad::xy_pad(ui, pad, &params[xi], &mut x, &params[yi], &mut y) {
+                    self.values[xi] = x;
+                    self.values[yi] = y;
+                    changed.extend([xi, yi]);
+                }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    for row in beside.chunks(3) {
+                        ui.horizontal(|ui| {
+                            for &id in row {
+                                if knob(ui, &params[id], &mut self.values[id]) {
+                                    changed.push(id);
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        }
         ui.horizontal_wrapped(|ui| {
             for (id, def) in params.iter().enumerate() {
-                if knob(ui, def, &mut self.values[id]) {
-                    shared.send(Command::SetParam {
-                        track: self.slot,
-                        id,
-                        value: self.values[id],
-                    });
-                    self.preset = None; // edited: no longer exactly the preset
+                if !on_pad.contains(&id) && knob(ui, def, &mut self.values[id]) {
+                    changed.push(id);
                 }
             }
         });
+        for id in changed {
+            shared.send(Command::SetParam {
+                track: self.slot,
+                id,
+                value: self.values[id],
+            });
+            self.preset = None; // edited: no longer exactly the preset
+        }
         made
     }
 

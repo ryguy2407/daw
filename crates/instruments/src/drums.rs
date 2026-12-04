@@ -32,6 +32,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
     uses_input: false,
     drums: true,
     make_clip: None,
+    xy_pad: None,
 };
 
 /// The same kit with a drummer: it plays a beat by itself while the song plays
@@ -47,6 +48,14 @@ pub const DRUMMER_INFO: InstrumentInfo = InstrumentInfo {
     uses_input: false,
     drums: true,
     make_clip: Some(make_clip),
+    // Like a session drummer: how much they play, and how adventurous it is.
+    xy_pad: Some(crate::XyPad {
+        x: "density",
+        y: "complexity",
+        x_ends: ("Sparse", "Dense"),
+        y_ends: ("Simple", "Complex"),
+        beside: &["style", "fills", "humanize", "swing", "keep_time", "take"],
+    }),
 };
 
 const KICK_TUNE: usize = 0;

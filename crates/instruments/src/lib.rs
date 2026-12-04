@@ -32,6 +32,21 @@ pub struct InstrumentInfo {
     /// For instruments that play by themselves (the Drummer): a clip of what they
     /// would play with these parameter values. The app shows a "Make clip" button.
     pub make_clip: Option<fn(values: &[f32]) -> engine::MidiClip>,
+    /// Two parameters to play together on an X/Y pad (dragging moves both), shown
+    /// first in the app with a few related knobs beside it.
+    pub xy_pad: Option<XyPad>,
+}
+
+/// An X/Y pad: two parameters as one square, like a performance control.
+pub struct XyPad {
+    /// Parameter keys: across (left to right) and up (bottom to top).
+    pub x: &'static str,
+    pub y: &'static str,
+    /// What each end means, e.g. ("Sparse", "Dense").
+    pub x_ends: (&'static str, &'static str),
+    pub y_ends: (&'static str, &'static str),
+    /// Keys of knobs shown beside the pad (the instrument's others go below).
+    pub beside: &'static [&'static str],
 }
 
 impl InstrumentInfo {
@@ -86,6 +101,26 @@ mod tests {
                         p.max
                     );
                 }
+            }
+        }
+    }
+
+    /// An X/Y pad must name real parameters (and not the same one twice).
+    #[test]
+    fn xy_pads_name_real_params() {
+        for info in INSTRUMENTS {
+            let Some(pad) = &info.xy_pad else { continue };
+            let inst = (info.create)(48_000.0);
+            let params = inst.params();
+            let mut keys = vec![pad.x, pad.y];
+            keys.extend(pad.beside);
+            for (i, key) in keys.iter().enumerate() {
+                assert!(
+                    params.iter().any(|p| p.key == *key),
+                    "{}: no param {key}",
+                    info.id
+                );
+                assert!(!keys[..i].contains(key), "{}: {key} twice", info.id);
             }
         }
     }

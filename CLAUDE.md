@@ -67,8 +67,7 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 Drum machine plan (agreed 2026-12, user: both sound sources, both beat routes, Rock/Pop style first):
 (1) synthesised kit `drums` on General MIDI notes ✅ (2) beat generator `instruments::groove`: style + Density
 (sparse→dense) × Complexity (simple→complex), accents, ghost notes, fills, humanised timing/velocity ✅ (3) "Drummer" instrument plays
-the beat in time with the transport + "Make clip" ✅ (4) a generic X/Y pad in the app for a pair
-of params (Density × Complexity) (5) sample kits: load a folder of WAVs with velocity layers.
+the beat in time with the transport + "Make clip" ✅ (4) generic X/Y pad (Density × Complexity) ✅ (5) sample kits: load a folder of WAVs with velocity layers.
 Arrangement plan: (1) engine lanes + PlayFrom + Back to Arrangement, project save/load/export,
 `render project --arrangement` ✅ (2) app Arrangement View: Session/Arrangement switch (Tab), ruler +
 start marker, lanes, move/trim/loop/duplicate/delete clips, right-click insert, "Add scene at the end",
@@ -279,6 +278,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   when a beat dial changes; 4/4 from beat 0, nothing at negative beats); `make_clip(values)` = 8 bars
   (`CLIP_BARS`) as a `MidiClip` "Drummer". Presets Rock Steady, Driving Rock, Half-Time Ballad, Pop
   Groove, Ride Rock. `InstrumentInfo.make_clip: Option<fn(&[f32]) -> MidiClip>` (`plays_itself()`).
+  `InstrumentInfo.xy_pad: Option<XyPad{x, y (param keys), x_ends, y_ends (labels), beside (keys of knobs
+  shown next to it)}>` (test: keys exist, no repeats); Drummer: density × complexity, beside = the other
+  beat dials.
   `groove` (pub, beat generator): `Groove{style, density, complexity, fills, humanize, swing, ride, take}`,
   `generate(&g, bar, &mut Bar)` fills a fixed `Bar` (`MAX_HITS` 96, `Hit{beat 0..4, note, velocity}`, sorted
   with `sort_unstable_by` = no alloc, audio-thread safe; `render groove` proves it under `assert_no_alloc`).
@@ -356,7 +358,10 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   (not while typing); cleared when a set is opened/new; recordings aren't undoable), `Clip::set_name`,
   New MIDI clip (1 bar, empty), `MidiClip::notes_mut`, `clip::MIN_NOTE` public, `screenshot.rs`
   (`DAW_SCREENSHOT=x.ppm cargo run -p app` saves the window after 2 s and quits: use it to check UI changes;
-  `DAW_OPEN=x.dawset` opens a set first). `theme.rs`: Live-like dark look (`apply` at startup: charcoal
+  `DAW_OPEN=x.dawset` opens a set first; `DAW_WINDOW_SIZE=1000x1150` for a taller window). `xy_pad.rs`
+  (pad widget: click/drag sets both params via `from_normalized`, up = high, double-click = defaults,
+  guides + accent dot, ends labelled; pure `to_unit`/`to_point` tested); `track.rs` draws an instrument's
+  pad + `beside` knobs (rows of 3) first, then its other knobs. `theme.rs`: Live-like dark look (`apply` at startup: charcoal
   panels, two-tone grey buttons with dark outlines; orange `ACCENT` = on/selected via `selection`, `TRACK_ON`
   yellow activator (track number, = not muted), `SOLO` blue "S", `RECORD` red, `PLAY` green; `toggle`,
   `lit_button`, `SELECTED_SURFACE` for the selected track column/lane header). Use theme colours for new UI. UI keeps its own copy

@@ -15,6 +15,7 @@ mod theme;
 mod track;
 mod transport;
 mod ui;
+mod xy_pad;
 
 // In debug builds, swap in an allocator that can detect allocations. Any allocation
 // made inside `assert_no_alloc(|| ...)` (we wrap the audio callback in it) aborts the
@@ -25,10 +26,18 @@ mod ui;
 static ALLOC: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
 
 fn main() -> eframe::Result {
+    // `DAW_WINDOW_SIZE=1000x1100` (development aid, e.g. for taller screenshots).
+    let size = std::env::var("DAW_WINDOW_SIZE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
+        })
+        .unwrap_or([1000.0, 780.0]);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("DAW")
-            .with_inner_size([1000.0, 780.0])
+            .with_inner_size(size)
             .with_min_inner_size([360.0, 300.0]),
         ..Default::default()
     };
