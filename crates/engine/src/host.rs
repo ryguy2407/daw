@@ -1439,6 +1439,7 @@ impl Host {
                 // volume and pan.
                 let buf_r = &mut self.scratch_r[..frames];
                 buf_r.copy_from_slice(buf);
+                track.effects.set_position(b0, per, playing);
                 track.effects.process(buf, buf_r);
                 let peaks = apply_strip(&mut track.strip, buf, buf_r);
                 add_into(mix_l, mix_r, buf, buf_r, None);
@@ -1462,6 +1463,7 @@ impl Host {
             for (i, ret) in self.returns.iter_mut().enumerate() {
                 let [bus_l, bus_r] = &mut ret.bus;
                 let (bus_l, bus_r) = (&mut bus_l[..frames], &mut bus_r[..frames]);
+                ret.effects.set_position(b0, per, playing);
                 ret.effects.process(bus_l, bus_r);
                 let peaks = apply_strip(&mut ret.strip, bus_l, bus_r);
                 add_into(mix_l, mix_r, bus_l, bus_r, None);

@@ -23,6 +23,12 @@ pub trait Effect: Send {
     /// The song tempo, for effects that sync to it (delay times, LFOs). Called when
     /// the effect is added and whenever the tempo changes.
     fn set_tempo(&mut self, _bpm: f64) {}
+    /// Where the song is, for effects that act on beat lines (e.g. a beat repeater):
+    /// the beat at the start of the next `process` block, how far one sample moves
+    /// it, and whether the transport is playing. Called before every block while the
+    /// chain is told the position; when it isn't (or before the first call), an
+    /// effect that needs a beat should count one itself from the tempo.
+    fn set_position(&mut self, _beat: f64, _beats_per_sample: f64, _playing: bool) {}
     /// `value` is in the parameter's own units, clamped to its range.
     fn set_param(&mut self, id: usize, value: f32);
     /// Process a block of stereo audio in place. Both slices are the same length.
@@ -61,6 +67,8 @@ pub struct EffectChain {
     dry: [Vec<f32>; 2],
     sample_rate: f32,
     bpm: f64,
+    /// Song position for the next `process` call: (beat, beats per sample, playing).
+    position: Option<(f64, f64, bool)>,
 }
 
 impl EffectChain {
@@ -71,6 +79,7 @@ impl EffectChain {
             dry: [vec![0.0; CHAIN_BLOCK], vec![0.0; CHAIN_BLOCK]],
             sample_rate,
             bpm: 120.0,
+            position: None,
         }
     }
 
@@ -162,6 +171,12 @@ impl EffectChain {
         }
     }
 
+    /// Where the song is at the start of the next [`process`](Self::process) call
+    /// (passed on to every effect, block by block). Only lasts for that call.
+    pub fn set_position(&mut self, beat: f64, beats_per_sample: f64, playing: bool) {
+        self.position = Some((beat, beats_per_sample, playing));
+    }
+
     pub fn reset(&mut self) {
         for slot in self.slots.iter_mut().flatten() {
             slot.effect.reset();
@@ -179,13 +194,22 @@ impl EffectChain {
 
     /// Run the sound through every effect in turn. Real-time safe.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let position = self.position.take();
         if self.is_empty() {
             return;
         }
+        let mut done = 0;
         for (l, r) in left
             .chunks_mut(CHAIN_BLOCK)
             .zip(right.chunks_mut(CHAIN_BLOCK))
         {
+            if let Some((beat, per, playing)) = position {
+                let beat = beat + done as f64 * per;
+                for slot in self.slots.iter_mut().map_while(Option::as_mut) {
+                    slot.effect.set_position(beat, per, playing);
+                }
+            }
+            done += l.len();
             self.process_block(l, r);
         }
     }
@@ -288,6 +312,51 @@ pub(crate) mod tests {
         chain.take_all(|_| freed += 1);
         assert_eq!(freed, 2);
         assert!(chain.is_empty());
+    }
+
+    /// Records the positions it's told.
+    struct Where(std::sync::Arc<std::sync::Mutex<Vec<(f64, usize)>>>, f64);
+
+    impl Effect for Where {
+        fn name(&self) -> &str {
+            "where"
+        }
+        fn params(&self) -> &'static [ParamDef] {
+            PARAMS
+        }
+        fn set_sample_rate(&mut self, _: f32) {}
+        fn set_position(&mut self, beat: f64, _: f64, playing: bool) {
+            if playing {
+                self.1 = beat;
+            }
+        }
+        fn set_param(&mut self, _: usize, _: f32) {}
+        fn process(&mut self, left: &mut [f32], _: &mut [f32]) {
+            self.0.lock().unwrap().push((self.1, left.len()));
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn each_block_is_told_its_own_beat() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut chain = EffectChain::new(48_000.0);
+        chain
+            .insert(0, Box::new(Where(seen.clone(), -1.0)))
+            .ok()
+            .unwrap();
+        // 2500 frames = blocks of 1024, 1024, 452, starting at beat 8 (1024 samples a beat).
+        let (mut l, mut r) = (vec![0.0f32; 2500], vec![0.0f32; 2500]);
+        chain.set_position(8.0, 1.0 / 1024.0, true);
+        chain.process(&mut l, &mut r);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [(8.0, 1024), (9.0, 1024), (10.0, 452)]
+        );
+        // The position only lasts one call: without a new one, nothing is told.
+        seen.lock().unwrap().clear();
+        chain.process(&mut l[..10], &mut r[..10]);
+        assert_eq!(*seen.lock().unwrap(), [(10.0, 10)]);
     }
 
     #[test]

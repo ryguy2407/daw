@@ -133,7 +133,7 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
 - `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`,
   `ParamDef::new` const), `Preset` (key→value pairs, unspecified = default), `apply_preset`, `preset_values`;
   `effect`: `Effect` trait (stereo in place: `process(left, right)`, params/set_param/reset, `set_tempo(bpm)` default
-  no-op — chain calls it on insert and on `SetTempo`; `set_sample_rate` may run on the audio thread so it must not
+  no-op — chain calls it on insert and on `SetTempo`; `set_position(beat, beats_per_sample, playing)` default no-op — the host calls `EffectChain::set_position` before each track/return `process`, the chain passes it to every effect per 1024-frame block (only lasts that call); `set_sample_rate` may run on the audio thread so it must not
   allocate: buffers are sized at creation), `apply_effect_preset`,
   `EffectChain` (fixed `[Option<Slot>; MAX_EFFECTS=8]` filled from the front: insert/remove/move by rotating, no
   alloc; bypass crossfades ~10 ms via a wet `Smoother`, settled-off effects aren't run). Each host track: mono
@@ -207,7 +207,12 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   0.4–2x (smoothed), L/R from different line sums + width; ~0.65% of a core). Filter has `lfo_sync` (Free, 1/16 …
   4 bars). Delay/line reads wrap with comparisons, not `%` (halved reverb CPU). Tests: presets valid, finite at
   any block size, silence in → a whole quiet second within 40 s; delay echo timing/feedback/ping-pong; reverb
-  RT60, density, width.
+  RT60, density, width. `glitch` (beat repeater: each Interval rolls Chance → glitch on the line or a random
+  1/16 / 1/8 in it; first slice passes live while recorded into a fixed capture buffer, then repeats until
+  Length (≥ 2 slices); per repeat dice: Variation (slice ÷2/÷4, ≥ 1/32), Reverse, Pitch (×0.5/×2 by wrapping
+  read speed), Echo (slice → ping-pong echo line with damping, tempo-synced); Decay per repeat; 2 ms edge
+  fades on both the repeat and its source window; Insert (dry crossfades out) / Mix; dice = `Noise` seeded by
+  Take, so renders repeat; host beat when playing, else its own beat from the tempo).
 - `project`: `Project` (serde, `#[serde(default)]` everywhere so old sets load; `FORMAT_VERSION` 1; tempo,
   beats/bar, metronome, launch quantize, count-in, record bars, master dB, `tracks: Vec<Track>` (instrument:
   `Option<Device>` (None = audio track), monitor, volume/pan/mute/solo, sends_db, effects, `clips: Vec<Slot{scene,

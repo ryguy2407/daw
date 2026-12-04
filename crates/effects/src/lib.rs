@@ -9,6 +9,7 @@ mod bitcrush;
 mod delay;
 mod distortion;
 mod filter;
+mod glitch;
 mod reverb;
 mod sync;
 
@@ -33,6 +34,7 @@ pub static EFFECTS: &[EffectInfo] = &[
     bitcrush::INFO,
     delay::INFO,
     reverb::INFO,
+    glitch::INFO,
 ];
 
 pub fn find(id: &str) -> Option<&'static EffectInfo> {
