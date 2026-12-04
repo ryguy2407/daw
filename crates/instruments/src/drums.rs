@@ -17,19 +17,35 @@
 //!   and pitch), so repeated notes don't sound like a machine gun.
 
 use dsp::{DcBlocker, Decay, Mallet, Noise, Resonator, Svf, SvfCoeffs};
-use engine::{Curve, Instrument, ParamDef, Preset, Unit};
+use engine::{ClipNote, Curve, Instrument, MidiClip, ParamDef, Preset, SongPosition, Unit};
 
 use crate::InstrumentInfo;
 use crate::common::{db_to_gain, p};
+use crate::groove::{self, Bar, Groove, STYLE_LABELS, Style};
 
 pub const INFO: InstrumentInfo = InstrumentInfo {
     id: "drums",
     name: "Drums",
     description: "Modelled acoustic drum kit on the General MIDI drum notes",
-    create: |sr| Box::new(Drums::new(sr)),
+    create: |sr| Box::new(Drums::new(sr, false)),
     presets: PRESETS,
     uses_input: false,
     drums: true,
+    make_clip: None,
+};
+
+/// The same kit with a drummer: it plays a beat by itself while the song plays
+/// (Style, Density, Complexity...), and "Make clip" writes that beat into a clip.
+pub const DRUMMER_INFO: InstrumentInfo = InstrumentInfo {
+    id: "drummer",
+    name: "Drummer",
+    description: "Drum kit that plays its own beat in time with the song: style, \
+                  density, complexity, fills",
+    create: |sr| Box::new(Drums::new(sr, true)),
+    presets: DRUMMER_PRESETS,
+    uses_input: false,
+    drums: true,
+    make_clip: Some(make_clip),
 };
 
 const KICK_TUNE: usize = 0;
@@ -53,8 +69,118 @@ const CYMBAL_LEVEL: usize = 17;
 const DYNAMICS: usize = 18;
 const VARIATION: usize = 19;
 const VOLUME: usize = 20;
+const KIT_COUNT: usize = 21;
+// The Drummer's beat dials come after the kit's.
+const STYLE: usize = 21;
+const DENSITY: usize = 22;
+const COMPLEXITY: usize = 23;
+const FILLS: usize = 24;
+const HUMANIZE: usize = 25;
+const SWING: usize = 26;
+const KEEP_TIME: usize = 27;
+const TAKE: usize = 28;
+const ALL_COUNT: usize = 29;
 
-static PARAMS: &[ParamDef] = &[
+const TAKE_LABELS: &[&str] = &["1", "2", "3", "4", "5", "6", "7", "8"];
+
+const GROOVE_PARAMS: [ParamDef; ALL_COUNT - KIT_COUNT] = [
+    p(
+        "style",
+        "Style",
+        0.0,
+        (STYLE_LABELS.len() - 1) as f32,
+        0.0,
+        Unit::Choice(STYLE_LABELS),
+        Curve::Linear,
+    ),
+    // Sparse (0) to dense (1).
+    p(
+        "density",
+        "Density",
+        0.0,
+        1.0,
+        0.5,
+        Unit::Percent,
+        Curve::Linear,
+    ),
+    // Simple (0) to complex (1).
+    p(
+        "complexity",
+        "Complexity",
+        0.0,
+        1.0,
+        0.3,
+        Unit::Percent,
+        Curve::Linear,
+    ),
+    // None, every 8 bars (up to 50 %), every 4 bars (above).
+    p(
+        "fills",
+        "Fills",
+        0.0,
+        1.0,
+        0.5,
+        Unit::Percent,
+        Curve::Linear,
+    ),
+    p(
+        "humanize",
+        "Humanize",
+        0.0,
+        1.0,
+        0.5,
+        Unit::Percent,
+        Curve::Linear,
+    ),
+    p(
+        "swing",
+        "Swing",
+        0.0,
+        1.0,
+        0.0,
+        Unit::Percent,
+        Curve::Linear,
+    ),
+    p(
+        "keep_time",
+        "Keep Time",
+        0.0,
+        1.0,
+        0.0,
+        Unit::Choice(&["Hi-hat", "Ride"]),
+        Curve::Linear,
+    ),
+    p(
+        "take",
+        "Take",
+        0.0,
+        7.0,
+        0.0,
+        Unit::Choice(TAKE_LABELS),
+        Curve::Linear,
+    ),
+];
+
+/// The kit's knobs followed by the beat's (built at compile time, so there's one
+/// copy of each).
+const fn joined() -> [ParamDef; ALL_COUNT] {
+    let mut all = [KIT[0]; ALL_COUNT];
+    let mut i = 0;
+    while i < KIT_COUNT {
+        all[i] = KIT[i];
+        i += 1;
+    }
+    while i < ALL_COUNT {
+        all[i] = GROOVE_PARAMS[i - KIT_COUNT];
+        i += 1;
+    }
+    all
+}
+
+static KIT_PARAMS: [ParamDef; KIT_COUNT] = KIT;
+static DRUMMER_PARAMS: [ParamDef; ALL_COUNT] = joined();
+
+const KIT: [ParamDef; KIT_COUNT] = [
     p(
         "kick_tune",
         "Kick Tune",
@@ -323,6 +449,130 @@ const PRESETS: &[Preset] = &[
         ],
     },
 ];
+
+/// The Drummer's presets: a kit sound and a groove together.
+const DRUMMER_PRESETS: &[Preset] = &[
+    // Straight 8ths, kick on 1 and 3, the odd fill.
+    Preset {
+        name: "Rock Steady",
+        values: &[("density", 0.5), ("complexity", 0.25), ("fills", 0.4)],
+    },
+    // 16th hats and a busier kick, fills every 4 bars, in a big room.
+    Preset {
+        name: "Driving Rock",
+        values: &[
+            ("density", 0.85),
+            ("complexity", 0.4),
+            ("fills", 0.7),
+            ("kick_tune", 46.0),
+            ("kick_decay", 650.0),
+            ("kick_click", 0.3),
+            ("snare_tune", 165.0),
+            ("snare_decay", 380.0),
+            ("snare_wires", 0.7),
+            ("tom_tune", 100.0),
+            ("tom_decay", 1300.0),
+            ("hat_tone", 0.4),
+            ("crash_decay", 3500.0),
+            ("cymbal_tone", 0.4),
+        ],
+    },
+    // Half time: quarter hats, snare on 3, big and slow.
+    Preset {
+        name: "Half-Time Ballad",
+        values: &[
+            ("density", 0.1),
+            ("complexity", 0.2),
+            ("fills", 0.3),
+            ("kick_tune", 46.0),
+            ("kick_decay", 650.0),
+            ("snare_tune", 165.0),
+            ("snare_decay", 380.0),
+            ("tom_tune", 100.0),
+            ("tom_decay", 1300.0),
+            ("crash_decay", 3500.0),
+        ],
+    },
+    // Tight kit, ghost notes and open hats.
+    Preset {
+        name: "Pop Groove",
+        values: &[
+            ("density", 0.65),
+            ("complexity", 0.6),
+            ("fills", 0.5),
+            ("kick_tune", 60.0),
+            ("kick_decay", 220.0),
+            ("kick_click", 0.8),
+            ("snare_tune", 230.0),
+            ("snare_decay", 140.0),
+            ("snare_wires", 0.45),
+            ("tom_tune", 140.0),
+            ("tom_decay", 400.0),
+            ("hat_tone", 0.65),
+            ("hat_open", 450.0),
+        ],
+    },
+    // Time on the ride, a 60s kit.
+    Preset {
+        name: "Ride Rock",
+        values: &[
+            ("density", 0.55),
+            ("complexity", 0.4),
+            ("keep_time", 1.0),
+            ("kick_tune", 58.0),
+            ("kick_decay", 300.0),
+            ("snare_tune", 210.0),
+            ("snare_wires", 0.8),
+            ("tom_tune", 150.0),
+            ("cymbal_tone", 0.3),
+            ("ride_decay", 3500.0),
+        ],
+    },
+];
+
+/// How many bars "Make clip" writes: a whole phrase (fills come every 4 or 8 bars),
+/// so the clip loops round with its fill and crash in place.
+const CLIP_BARS: u32 = 8;
+
+/// The beat settings in a full set of Drummer parameter values.
+fn groove_from(values: &[f32]) -> Groove {
+    let v = |i: usize| {
+        values
+            .get(i)
+            .copied()
+            .unwrap_or(GROOVE_PARAMS[i - KIT_COUNT].default)
+    };
+    Groove {
+        style: Style::from_index(v(STYLE).round().max(0.0) as usize),
+        density: v(DENSITY),
+        complexity: v(COMPLEXITY),
+        fills: v(FILLS),
+        humanize: v(HUMANIZE),
+        swing: v(SWING),
+        ride: v(KEEP_TIME) >= 0.5,
+        take: v(TAKE).round().max(0.0) as u32,
+    }
+}
+
+/// "Make clip": the beat the Drummer would play for [`CLIP_BARS`] bars, as a clip.
+fn make_clip(values: &[f32]) -> MidiClip {
+    let g = groove_from(values);
+    let mut bar = Bar::new();
+    let mut notes = Vec::new();
+    for b in 0..CLIP_BARS {
+        groove::generate(&g, b, &mut bar);
+        notes.extend(bar.hits().iter().map(|h| ClipNote {
+            start: b as f64 * groove::BEATS + h.beat,
+            length: 0.25,
+            note: h.note,
+            velocity: h.velocity,
+        }));
+    }
+    MidiClip::new("Drummer", CLIP_BARS as f64 * groove::BEATS, notes)
+}
+
+/// Most hits one `process` call can start (a long block over a bar line).
+const MAX_PENDING: usize = 2 * groove::MAX_HITS;
 
 /// Overall level, so a full beat peaks a few dB below full scale.
 const OUT_GAIN: f32 = 0.22;
@@ -813,7 +1063,21 @@ const G_CYMBALS: usize = 4;
 
 pub struct Drums {
     sample_rate: f32,
-    values: [f32; 21],
+    params: &'static [ParamDef],
+    values: [f32; ALL_COUNT],
+    /// Plays the beat by itself (the Drummer).
+    drummer: bool,
+    groove: Groove,
+    /// The bar the generator made last, and which bar it is.
+    bar: Bar,
+    bar_index: Option<u32>,
+    /// From the host, for the next `process` call.
+    position: Option<SongPosition>,
+    /// Where the last `process` call ended (beats), so a hit on the line between
+    /// two calls plays exactly once.
+    done_until: f64,
+    /// This call's hits: (sample offset, note, velocity), in order.
+    pending: [(usize, u8, f32); MAX_PENDING],
     kick: Kick,
     snare: Snare,
     side_stick: Modal,
@@ -833,7 +1097,7 @@ pub struct Drums {
 }
 
 impl Drums {
-    pub fn new(sample_rate: f32) -> Self {
+    pub fn new(sample_rate: f32, drummer: bool) -> Self {
         let tom = || {
             Modal::new(
                 &HEAD_RATIOS[..5],
@@ -841,9 +1105,22 @@ impl Drums {
                 &[1.0, 0.6, 0.45, 0.4, 0.35],
             )
         };
+        let params: &'static [ParamDef] = if drummer {
+            &DRUMMER_PARAMS
+        } else {
+            &KIT_PARAMS
+        };
         let mut d = Self {
             sample_rate,
-            values: [0.0; 21],
+            params,
+            values: [0.0; ALL_COUNT],
+            drummer,
+            groove: Groove::default(),
+            bar: Bar::new(),
+            bar_index: None,
+            position: None,
+            done_until: f64::NEG_INFINITY,
+            pending: [(0, 0, 0.0); MAX_PENDING],
             kick: Kick::new(),
             snare: Snare::new(),
             side_stick: Modal::new(&[1.0, 2.1, 3.7], &[1.0, 0.7, 0.5], &[1.0, 0.6, 0.4]),
@@ -862,7 +1139,7 @@ impl Drums {
             dc: DcBlocker::new(sample_rate),
             check: 0,
         };
-        for (i, p) in PARAMS.iter().enumerate() {
+        for (i, p) in params.iter().enumerate() {
             d.set_param(i, p.default);
         }
         for r in d.levels.iter_mut().chain([&mut d.volume]) {
@@ -1020,68 +1297,8 @@ impl Drums {
         }
     }
 
-    fn update_active(&mut self) {
-        self.kick.head.update_active();
-        self.snare.head.update_active();
-        self.side_stick.update_active();
-        for t in &mut self.toms {
-            t.update_active();
-        }
-        self.crash.update_active();
-        self.ride.update_active();
-        self.bell.update_active();
-    }
-}
-
-impl Instrument for Drums {
-    fn name(&self) -> &str {
-        INFO.name
-    }
-
-    fn params(&self) -> &'static [ParamDef] {
-        PARAMS
-    }
-
-    fn set_sample_rate(&mut self, sr: f32) {
-        self.sample_rate = sr;
-        self.dc.set_sample_rate(sr);
-        self.update_filters();
-        self.reset();
-    }
-
-    fn note_on(&mut self, note: u8, velocity: f32) {
-        if let Some(piece) = piece_for(note) {
-            self.hit(piece, velocity.clamp(0.0, 1.0));
-        }
-    }
-
-    /// Drums ring on after the stick has left: note-offs do nothing.
-    fn note_off(&mut self, _note: u8) {}
-
-    fn set_param(&mut self, id: usize, value: f32) {
-        let Some(slot) = self.values.get_mut(id) else {
-            return;
-        };
-        *slot = value;
-        let group = match id {
-            KICK_LEVEL => Some(G_KICK),
-            SNARE_LEVEL => Some(G_SNARE),
-            TOM_LEVEL => Some(G_TOMS),
-            HAT_LEVEL => Some(G_HAT),
-            CYMBAL_LEVEL => Some(G_CYMBALS),
-            _ => None,
-        };
-        if let Some(g) = group {
-            self.levels[g].target = db_to_gain(value);
-        }
-        match id {
-            VOLUME => self.volume.target = db_to_gain(value),
-            HAT_TONE => self.update_filters(),
-            _ => {}
-        }
-    }
-
-    fn process(&mut self, _audio_in: &[f32], out: &mut [f32]) {
+    /// Render the kit (whatever is ringing) into `out`, overwriting it.
+    fn render(&mut self, out: &mut [f32]) {
         out.fill(0.0);
         let n = out.len();
         if n == 0 {
@@ -1141,6 +1358,141 @@ impl Instrument for Drums {
             self.check = 0;
             self.update_active();
         }
+    }
+
+    /// The Drummer: put the hits that fall in the next `n` samples into `pending`
+    /// (sample offset, note, velocity), in order. Returns how many.
+    fn collect_hits(&mut self, n: usize) -> usize {
+        let Some(pos) = self.position.take() else {
+            return 0;
+        };
+        if !self.drummer || !pos.playing || pos.clip_playing || n == 0 {
+            self.done_until = f64::NEG_INFINITY;
+            return 0;
+        }
+        let per = pos.beats_per_sample.max(1e-12);
+        let start = pos.beat;
+        let end = start + n as f64 * per;
+        // Carry on exactly from the last call (rounding could otherwise play a hit
+        // on the line twice or not at all); after a jump, start here.
+        let from = if (start - self.done_until).abs() < per {
+            self.done_until
+        } else {
+            start
+        };
+        self.done_until = end;
+        // A hit plays on its nearest sample: this block takes the hits within half a
+        // sample of its own samples (the same whatever the block sizes).
+        let (lo, hi) = (from - 0.5 * per, end - 0.5 * per);
+        let mut count = 0;
+        let first = (lo / groove::BEATS).floor().max(0.0) as u32;
+        let last = (hi / groove::BEATS).floor();
+        if last < 0.0 {
+            return 0; // count-in
+        }
+        for bar in first..=last as u32 {
+            if self.bar_index != Some(bar) {
+                groove::generate(&self.groove, bar, &mut self.bar);
+                self.bar_index = Some(bar);
+            }
+            let bar_start = bar as f64 * groove::BEATS;
+            for h in self.bar.hits() {
+                let beat = bar_start + h.beat;
+                if beat >= lo && beat < hi && count < MAX_PENDING {
+                    let offset =
+                        (((beat - start) / per + 0.5).floor().max(0.0) as usize).min(n - 1);
+                    self.pending[count] = (offset, h.note, h.velocity);
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn update_active(&mut self) {
+        self.kick.head.update_active();
+        self.snare.head.update_active();
+        self.side_stick.update_active();
+        for t in &mut self.toms {
+            t.update_active();
+        }
+        self.crash.update_active();
+        self.ride.update_active();
+        self.bell.update_active();
+    }
+}
+
+impl Instrument for Drums {
+    fn name(&self) -> &str {
+        INFO.name
+    }
+
+    fn params(&self) -> &'static [ParamDef] {
+        self.params
+    }
+
+    fn set_sample_rate(&mut self, sr: f32) {
+        self.sample_rate = sr;
+        self.dc.set_sample_rate(sr);
+        self.update_filters();
+        self.reset();
+    }
+
+    fn note_on(&mut self, note: u8, velocity: f32) {
+        if let Some(piece) = piece_for(note) {
+            self.hit(piece, velocity.clamp(0.0, 1.0));
+        }
+    }
+
+    /// Drums ring on after the stick has left: note-offs do nothing.
+    fn note_off(&mut self, _note: u8) {}
+
+    fn set_param(&mut self, id: usize, value: f32) {
+        if id >= self.params.len() {
+            return;
+        }
+        self.values[id] = value;
+        if id >= KIT_COUNT {
+            // A beat dial: the next hits come from the new settings.
+            self.groove = groove_from(&self.values);
+            self.bar_index = None;
+            return;
+        }
+        let group = match id {
+            KICK_LEVEL => Some(G_KICK),
+            SNARE_LEVEL => Some(G_SNARE),
+            TOM_LEVEL => Some(G_TOMS),
+            HAT_LEVEL => Some(G_HAT),
+            CYMBAL_LEVEL => Some(G_CYMBALS),
+            _ => None,
+        };
+        if let Some(g) = group {
+            self.levels[g].target = db_to_gain(value);
+        }
+        match id {
+            VOLUME => self.volume.target = db_to_gain(value),
+            HAT_TONE => self.update_filters(),
+            _ => {}
+        }
+    }
+
+    fn set_position(&mut self, position: SongPosition) {
+        self.position = Some(position);
+    }
+
+    fn process(&mut self, _audio_in: &[f32], out: &mut [f32]) {
+        // The drummer's hits in this block, each started at its own sample.
+        let count = self.collect_hits(out.len());
+        let mut pos = 0;
+        for k in 0..count {
+            let (offset, note, velocity) = self.pending[k];
+            if offset > pos {
+                self.render(&mut out[pos..offset]);
+                pos = offset;
+            }
+            self.note_on(note, velocity);
+        }
+        self.render(&mut out[pos..]);
     }
 
     fn reset(&mut self) {
@@ -1210,6 +1562,127 @@ mod tests {
         (x.iter().map(|s| s * s).sum::<f32>() / x.len() as f32).sqrt()
     }
 
+    /// 120 BPM at 48 kHz.
+    const PER: f64 = 2.0 / 48_000.0;
+
+    /// The Drummer playing from `start` (beat) in blocks of `block`, `samples` long.
+    fn drummer(values: &[(usize, f32)], start: f64, block: usize, samples: usize) -> Vec<f32> {
+        let mut d = Drums::new(SR, true);
+        for &(id, v) in values {
+            d.set_param(id, v);
+        }
+        let mut out = vec![0.0; samples];
+        let mut done = 0;
+        for chunk in out.chunks_mut(block) {
+            d.set_position(SongPosition {
+                beat: start + done as f64 * PER,
+                beats_per_sample: PER,
+                playing: true,
+                clip_playing: false,
+            });
+            d.process(&[], chunk);
+            done += chunk.len();
+        }
+        out
+    }
+
+    #[test]
+    fn the_drummer_plays_exactly_what_make_clip_writes() {
+        let settings = [
+            (DENSITY, 0.8),
+            (COMPLEXITY, 0.7),
+            (FILLS, 1.0),
+            (HUMANIZE, 1.0),
+        ];
+        let samples = (8.0 / PER) as usize; // 2 bars
+        let live = drummer(&settings, 0.0, 256, samples);
+
+        // The same kit, with the clip's notes played at their exact samples.
+        let mut values = [0.0f32; ALL_COUNT];
+        for (i, p) in DRUMMER_PARAMS.iter().enumerate() {
+            values[i] = p.default;
+        }
+        for &(id, v) in &settings {
+            values[id] = v;
+        }
+        let clip = make_clip(&values);
+        let mut kit = Drums::new(SR, false);
+        let mut out = vec![0.0f32; samples];
+        let mut pos = 0;
+        for n in clip.notes() {
+            let at = ((n.start / PER).round() as usize).min(samples);
+            if at > pos {
+                kit.process(&[], &mut out[pos..at]);
+                pos = at;
+            }
+            if at < samples {
+                kit.note_on(n.note, n.velocity);
+            }
+        }
+        kit.process(&[], &mut out[pos..]);
+        assert!(peak(&live) > 0.05);
+        let diff = live
+            .iter()
+            .zip(&out)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f32::max);
+        assert!(diff < 1e-3, "differs by {diff}");
+        assert_eq!(clip.length, 32.0);
+    }
+
+    #[test]
+    fn block_size_doesnt_change_the_beat() {
+        // Hits on the line between two blocks must play once, whatever the blocks.
+        let samples = (8.0 / PER) as usize;
+        let a = drummer(&[(DENSITY, 1.0)], 0.0, 256, samples);
+        let b = drummer(&[(DENSITY, 1.0)], 0.0, 100, samples);
+        let c = drummer(&[(DENSITY, 1.0)], 0.0, 1, 24_000);
+        // (Tiny differences are rounding; a doubled or missing hit would be > 0.01.)
+        let diff = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max);
+        assert!(diff < 1e-4, "{diff}");
+        let diff = a
+            .iter()
+            .zip(&c)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max);
+        assert!(diff < 1e-4, "{diff}");
+    }
+
+    #[test]
+    fn the_drummer_is_quiet_when_it_should_be() {
+        let mut d = Drums::new(SR, true);
+        let mut out = vec![0.0; 48_000];
+        for (playing, clip_playing) in [(false, false), (true, true)] {
+            for chunk in out.chunks_mut(512) {
+                d.set_position(SongPosition {
+                    beat: 0.0,
+                    beats_per_sample: PER,
+                    playing,
+                    clip_playing,
+                });
+                d.process(&[], chunk);
+            }
+            assert_eq!(peak(&out), 0.0, "playing {playing}, clip {clip_playing}");
+        }
+        // Count-in (negative beats): nothing until beat 0.
+        let mut out = drummer(&[], -4.0, 512, (4.0 / PER) as usize - 600);
+        assert_eq!(peak(&out), 0.0);
+        // The plain kit never plays by itself.
+        let mut kit = Drums::new(SR, false);
+        kit.set_position(SongPosition {
+            beat: 0.0,
+            beats_per_sample: PER,
+            playing: true,
+            clip_playing: false,
+        });
+        kit.process(&[], &mut out);
+        assert_eq!(peak(&out), 0.0);
+    }
+
     #[test]
     fn general_midi_map() {
         assert_eq!(piece_for(36), Some(Piece::Kick));
@@ -1224,7 +1697,7 @@ mod tests {
     #[test]
     fn every_piece_sounds_and_stops() {
         for note in [36, 37, 38, 41, 45, 48, 42, 44, 46, 49, 51, 53] {
-            let mut d = Drums::new(SR);
+            let mut d = Drums::new(SR, false);
             d.note_on(note, 1.0);
             let out = render(&mut d, 48_000 * 8);
             let p = peak(&out);
@@ -1238,12 +1711,12 @@ mod tests {
     fn soft_hits_are_quieter() {
         for note in [36, 38, 42] {
             let loud = {
-                let mut d = Drums::new(SR);
+                let mut d = Drums::new(SR, false);
                 d.note_on(note, 1.0);
                 rms(&render(&mut d, 4800))
             };
             let soft = {
-                let mut d = Drums::new(SR);
+                let mut d = Drums::new(SR, false);
                 d.note_on(note, 0.25);
                 rms(&render(&mut d, 4800))
             };
@@ -1254,7 +1727,7 @@ mod tests {
     #[test]
     fn closed_hat_chokes_the_open_one() {
         let tail = |choke: bool| {
-            let mut d = Drums::new(SR);
+            let mut d = Drums::new(SR, false);
             d.set_param(VARIATION, 0.0);
             d.note_on(46, 1.0);
             render(&mut d, 4800);
@@ -1271,7 +1744,7 @@ mod tests {
     fn kick_rings_at_its_tuning() {
         // After the pitch drop, the kick's lowest mode is at Kick Tune: count zero
         // crossings between 100 and 300 ms.
-        let mut d = Drums::new(SR);
+        let mut d = Drums::new(SR, false);
         d.set_param(VARIATION, 0.0);
         d.set_param(KICK_TUNE, 60.0);
         d.set_param(KICK_DECAY, 1500.0);

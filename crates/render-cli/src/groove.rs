@@ -65,6 +65,7 @@ fn render_one(opts: &Options, out: &Path) -> Result<bool, String> {
         input: &[],
         tail: 3.0,
         sample_rate: opts.sample_rate,
+        play: None,
     };
     crate::render_instrument("drums", opts.preset, &render, out)
 }

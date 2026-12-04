@@ -27,7 +27,8 @@ pub use host::{
 };
 pub use input::InputSource;
 pub use instrument::{
-    Curve, Instrument, ParamDef, Preset, Unit, apply_preset, param_index, preset_values,
+    Curve, Instrument, ParamDef, Preset, SongPosition, Unit, apply_preset, param_index,
+    preset_values,
 };
 pub use params::{AtomicF32, AtomicF64};
 pub use preset_file::PresetFile;

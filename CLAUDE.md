@@ -66,9 +66,8 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (Arrangement View, milestone 8: steps 1–3 done)
 Drum machine plan (agreed 2026-12, user: both sound sources, both beat routes, Rock/Pop style first):
 (1) synthesised kit `drums` on General MIDI notes ✅ (2) beat generator `instruments::groove`: style + Density
-(sparse→dense) × Complexity (simple→complex), accents, ghost notes, fills, humanised timing/velocity ✅ (3) the instrument plays
-the beat in time with the transport (instruments will need the song position, like `Effect::set_position`)
-+ a "Make clip" button writing the current beat into a MIDI clip (4) a generic X/Y pad in the app for a pair
+(sparse→dense) × Complexity (simple→complex), accents, ghost notes, fills, humanised timing/velocity ✅ (3) "Drummer" instrument plays
+the beat in time with the transport + "Make clip" ✅ (4) a generic X/Y pad in the app for a pair
 of params (Density × Complexity) (5) sample kits: load a folder of WAVs with velocity layers.
 Arrangement plan: (1) engine lanes + PlayFrom + Back to Arrangement, project save/load/export,
 `render project --arrangement` ✅ (2) app Arrangement View: Session/Arrangement switch (Tab), ruler +
@@ -136,7 +135,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `Click` (1 ms fade-in sine blip, metronome), `hit::{Decay, Mallet}` (exp decay-only envelope, `hit` keeps the louder level, `set_time` changes the fall at once = choke; raised-cosine stick push with fixed total push so short contact = brighter), `Resonator` (modal: decaying rotating phasor,
   `set(freq, t60)`, `set_decay` keeps the level, exact `amplitude()`, flushed when silent), `Scale` (12-bit note mask) + `Quantizer` (snap to scale with hysteresis), `StreamResampler` (live linear
   rate conversion), `midi_to_hz`/`hz_to_midi`.
-- `engine`: `Instrument` trait (+ `max_voices`, `active_voices`), `ParamDef` (key/name/range/`Unit`/`Curve`,
+- `engine`: `Instrument` trait (+ `max_voices`, `active_voices`, `set_position(SongPosition{beat,
+  beats_per_sample, playing, clip_playing})` default no-op: the host calls it before every instrument
+  `process` piece; `clip_playing` = session clip playing or (following) an arrangement placement under b0), `ParamDef` (key/name/range/`Unit`/`Curve`,
   `ParamDef::new` const), `Preset` (key→value pairs, unspecified = default), `apply_preset`, `preset_values`;
   `effect`: `Effect` trait (stereo in place: `process(left, right)`, params/set_param/reset, `set_tempo(bpm)` default
   no-op — chain calls it on insert and on `SetTempo`; `set_position(beat, beats_per_sample, playing)` default no-op — the host calls `EffectChain::set_position` before each track/return `process`, the chain passes it to every effect per 1024-frame block (only lasts that call); `set_sample_rate` may run on the audio thread so it must not
@@ -269,7 +270,14 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   (12 jittered log-spaced modes, wash + burst noise, high cut darkening as it rings). Per-hit Variation
   (level/contact/pitch jitter), Dynamics curve, per-piece balance consts (`KICK_GAIN`…), group levels
   ramped per block, `OUT_GAIN` 0.22 (beat peaks ≈ -3 dBFS). Only active pieces are rendered. Presets Studio
-  Rock, Big Room, Tight & Dry, Vintage 60s, Jazz.
+  Rock, Big Room, Tight & Dry, Vintage 60s, Jazz. **Drummer** (`DRUMMER_INFO`, `Drums::new(sr, true)`):
+  params = `KIT` (21) + `GROOVE_PARAMS` (style, density, complexity, fills, humanize, swing, keep_time,
+  take; ids 21..28) joined by a `const fn`; plays `groove::generate` bars itself while `playing &&
+  !clip_playing` (`collect_hits`: each block takes hits within half a sample of its samples, from
+  `done_until` so block edges never double/miss; hits at their nearest sample; bar cached, regenerated
+  when a beat dial changes; 4/4 from beat 0, nothing at negative beats); `make_clip(values)` = 8 bars
+  (`CLIP_BARS`) as a `MidiClip` "Drummer". Presets Rock Steady, Driving Rock, Half-Time Ballad, Pop
+  Groove, Ride Rock. `InstrumentInfo.make_clip: Option<fn(&[f32]) -> MidiClip>` (`plays_itself()`).
   `groove` (pub, beat generator): `Groove{style, density, complexity, fills, humanize, swing, ride, take}`,
   `generate(&g, bar, &mut Bar)` fills a fixed `Bar` (`MAX_HITS` 96, `Hit{beat 0..4, note, velocity}`, sorted
   with `sort_unstable_by` = no alloc, audio-thread safe; `render groove` proves it under `assert_no_alloc`).
@@ -314,7 +322,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   when changed, all off + leave programmer mode on drop) with `ui/controller.rs` (Setup row, auto-connects the
   first one found; keyboard auto-connect skips controllers; pad = launch / empty pad = stop track; APC faders →
   volume via `fader_db`; `update_lights` each frame: first 8 tracks × 8 scenes);
-  `toggle_record` picks the selected slot (or the track's first empty), `apply_recorded` mirrors engine notes, `ui/set.rs` (Project row above the transport: name, New, Open ▾ (`project::list`),
+  "Make clip" (shown when `InstrumentInfo.make_clip` is set; `editor_ui` returns the clip →
+  `place_made_clip`: selected empty slot of that track, else its first empty one; undoable; switches to
+  Clip view), `toggle_record` picks the selected slot (or the track's first empty), `apply_recorded` mirrors engine notes, `ui/set.rs` (Project row above the transport: name, New, Open ▾ (`project::list`),
   Save (Ctrl+S), Save as… (name box, warns on overwrite), Folder, message; drop a .dawset to open; `to_project`
   via `TrackUi::to_file/from_file`, `EffectUi::to_device/from_device`, `ReturnUi::to_file/from_file`,
   `TransportPanel::save_to/load_from`; Export… row (`ExportForm`: scene or all used in order, bars 0 = Auto) →
@@ -349,7 +359,8 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `lit_button`, `SELECTED_SURFACE` for the selected track column/lane header). Use theme colours for new UI. UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
-- `render-cli` (binary `render`): `render project x.dawset --arrangement` exports the timeline (the demo set has one); `render tone …`, `render instrument <id> [--preset name|file.json|all] [--midi file.mid]
+- `render-cli` (binary `render`): `render project x.dawset --arrangement` exports the timeline (the demo set has one); `render tone …`, `render instrument <id> [--preset name|file.json|all]` (an instrument that `plays_itself` gets the transport
+running 8 bars (`RenderOptions.play`), then Stop, instead of a demo pattern) `render instrument <id> [--preset name|file.json|all] [--midi file.mid]
   [--input file.wav] [--transpose n]` (`--input` = mono audio_in via `Host::process_with_input`, resampled by
   `input.rs`, padded to full length; demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
   timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,

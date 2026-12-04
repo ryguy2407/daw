@@ -113,6 +113,21 @@ pub struct Preset {
     pub values: &'static [(&'static str, f32)],
 }
 
+/// Where the song is, for instruments that play by themselves (a drummer).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SongPosition {
+    /// Beat at the start of the next `process` call (negative during a count-in).
+    pub beat: f64,
+    /// How far one sample moves the beat.
+    pub beats_per_sample: f64,
+    /// The transport is running.
+    pub playing: bool,
+    /// The track is playing notes from a clip right now (a session clip, or an
+    /// arrangement clip under the playhead): an instrument that plays by itself
+    /// should leave the track to it.
+    pub clip_playing: bool,
+}
+
 /// A sound source played by notes.
 ///
 /// `Send` means a value can be moved to another thread. Instruments are created on
@@ -136,6 +151,9 @@ pub trait Instrument: Send {
     fn process(&mut self, audio_in: &[f32], out: &mut [f32]);
     /// Silence everything immediately (stop button, panic).
     fn reset(&mut self);
+    /// Called before every `process` call while the instrument is on a track, for
+    /// instruments that play in time with the song by themselves. Most ignore it.
+    fn set_position(&mut self, _position: SongPosition) {}
     /// Most notes this instrument plays at once.
     fn max_voices(&self) -> usize;
     /// Notes currently sounding (for CPU reports and meters).

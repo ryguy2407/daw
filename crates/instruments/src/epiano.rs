@@ -34,6 +34,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
     presets: PRESETS,
     uses_input: false,
     drums: false,
+    make_clip: None,
 };
 
 const MAX_VOICES: usize = 16;

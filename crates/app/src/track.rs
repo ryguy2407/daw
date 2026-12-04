@@ -5,7 +5,7 @@
 //! changed by sending commands (tagged with the track's engine `slot`).
 
 use eframe::egui;
-use engine::{Clip, Command, Host, HostShared, Lane, MAX_RETURNS, Placement};
+use engine::{Clip, Command, Host, HostShared, Lane, MAX_RETURNS, MidiClip, Placement};
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::fx::EffectUi;
@@ -356,17 +356,30 @@ impl TrackUi {
         }
     }
 
-    /// The selected track's editor: instrument and preset pickers, then the knobs.
-    /// The selected track's editor: its instrument, then its effects.
-    pub fn editor_ui(&mut self, ui: &mut egui::Ui, shared: &HostShared, sample_rate: Option<f32>) {
-        self.instrument_ui(ui, shared, sample_rate);
+    /// The selected track's editor: its instrument, then its effects. Returns a clip
+    /// the instrument made ("Make clip"), for the caller to put in a slot.
+    pub fn editor_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        shared: &HostShared,
+        sample_rate: Option<f32>,
+    ) -> Option<MidiClip> {
+        let made = self.instrument_ui(ui, shared, sample_rate);
         ui.add_space(8.0);
         ui.separator();
         ui.strong("Effects");
         self.effects_ui(ui, shared, sample_rate);
+        made
     }
 
-    fn instrument_ui(&mut self, ui: &mut egui::Ui, shared: &HostShared, sample_rate: Option<f32>) {
+    /// Instrument and preset pickers, then the knobs.
+    fn instrument_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        shared: &HostShared,
+        sample_rate: Option<f32>,
+    ) -> Option<MidiClip> {
+        let mut made = None;
         let mut new_instrument = None;
         let mut new_preset = None;
         let mut make_audio = false;
@@ -447,6 +460,18 @@ impl TrackUi {
                 });
             let voices = shared.track_voices[self.slot].load(std::sync::atomic::Ordering::Relaxed);
             ui.weak(format!("{voices} voice(s)"));
+            if let Some(make) = self.instrument.make_clip
+                && ui
+                    .button("Make clip")
+                    .on_hover_text(
+                        "Write what it's playing (8 bars) into a clip on this track: the \
+                         selected empty slot, or the first empty one. Edit it in the piano \
+                         roll; while a clip plays, the instrument leaves the track to it",
+                    )
+                    .clicked()
+            {
+                made = Some(make(&self.values));
+            }
         });
         if make_audio && !self.audio {
             self.audio = true;
@@ -467,7 +492,7 @@ impl TrackUi {
                  ● Rec. Recordings loop in time; changing the tempo speeds them up or \
                  slows them down (and changes their pitch), like a record.",
             );
-            return;
+            return made;
         }
         if let Some(choice) = new_preset {
             self.select_preset(choice, shared);
@@ -493,6 +518,7 @@ impl TrackUi {
                 }
             }
         });
+        made
     }
 
     /// For saving in a project. Clips still being recorded are left out (with a

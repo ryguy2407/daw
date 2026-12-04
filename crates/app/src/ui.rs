@@ -602,7 +602,14 @@ impl eframe::App for DawApp {
                         match self.editing_return {
                             Some(k) => self.returns[k].editor_ui(ui, &self.shared, sample_rate),
                             None => {
-                                self.tracks[self.current].editor_ui(ui, &self.shared, sample_rate)
+                                let made = self.tracks[self.current].editor_ui(
+                                    ui,
+                                    &self.shared,
+                                    sample_rate,
+                                );
+                                if let Some(clip) = made {
+                                    self.place_made_clip(self.current, clip);
+                                }
                             }
                         }
                     }

@@ -580,6 +580,32 @@ impl DawApp {
         }
     }
 
+    /// Put a clip an instrument made ("Make clip") on track `i`: in the selected slot
+    /// if it's this track's and empty, else the track's first empty slot. Undoable;
+    /// then shows it in the clip view.
+    pub(super) fn place_made_clip(&mut self, i: usize, clip: MidiClip) {
+        let track = &self.tracks[i];
+        let scene = match self.selected_slot() {
+            Some((t, s)) if t == i && track.clips[s].is_none() => Some(s),
+            _ => track.clips.iter().position(Option::is_none),
+        };
+        let Some(scene) = scene else {
+            self.clip_message = Some(format!(
+                "Track {} has no empty clip slot: delete a clip first.",
+                track.slot + 1
+            ));
+            return;
+        };
+        let bars = clip.length / self.transport.beats_per_bar().max(1) as f64;
+        self.edit_clip(i, scene, Some(clip.into()), false);
+        self.selected_clip = Some((self.tracks[i].slot, scene));
+        self.detail = super::Detail::Clip;
+        self.clip_message = Some(format!(
+            "Made a {bars:.0}-bar clip in scene {}. Launch it to play it.",
+            scene + 1
+        ));
+    }
+
     /// Index into `tracks` and scene of the selected clip slot, if it still exists.
     fn selected_slot(&self) -> Option<(usize, usize)> {
         let (slot, scene) = self.selected_clip?;

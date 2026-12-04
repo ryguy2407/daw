@@ -29,6 +29,16 @@ pub struct InstrumentInfo {
     /// Plays drum sounds on the General MIDI drum notes (36 kick, 38 snare, 42 hi-hat
     /// ...) rather than pitched notes: demos play it a beat.
     pub drums: bool,
+    /// For instruments that play by themselves (the Drummer): a clip of what they
+    /// would play with these parameter values. The app shows a "Make clip" button.
+    pub make_clip: Option<fn(values: &[f32]) -> engine::MidiClip>,
+}
+
+impl InstrumentInfo {
+    /// Plays by itself while the song plays (needs the transport running to sound).
+    pub fn plays_itself(&self) -> bool {
+        self.make_clip.is_some()
+    }
 }
 
 /// The registry: every built-in instrument.
@@ -38,6 +48,7 @@ pub static INSTRUMENTS: &[InstrumentInfo] = &[
     vocoder::INFO,
     epiano::INFO,
     drums::INFO,
+    drums::DRUMMER_INFO,
 ];
 
 pub fn find(id: &str) -> Option<&'static InstrumentInfo> {

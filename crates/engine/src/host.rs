@@ -20,7 +20,7 @@ use crate::mixer::Strip;
 use crate::record::{AudioTake, RecordEvent, RecordState, Recorder};
 use crate::session::{ClipPlayer, ClipState, EventBuf, Launch, MAX_SCENES, Quantize};
 use crate::transport::{Metronome, Transport};
-use crate::{AtomicF32, AtomicF64, Instrument};
+use crate::{AtomicF32, AtomicF64, Instrument, SongPosition};
 
 /// Most tracks the engine can hold. Slots are created up front (empty ones cost
 /// nothing), so adding a track never allocates on the audio thread.
@@ -1368,6 +1368,20 @@ impl Host {
                 }
                 let buf = &mut self.scratch[..frames];
                 if let Some(inst) = track.instrument.as_mut() {
+                    // A session clip, or an arrangement clip under the playhead.
+                    let clip_playing = track.player.state().playing.is_some()
+                        || (track.follow
+                            && track.lane.as_ref().is_some_and(|lane| {
+                                lane.placements()
+                                    .iter()
+                                    .any(|p| p.start <= b0 && b0 < p.end())
+                            }));
+                    let position = |pos: usize| SongPosition {
+                        beat: b0 + pos as f64 * per,
+                        beats_per_sample: per,
+                        playing,
+                        clip_playing,
+                    };
                     // Render up to each event, apply it, carry on: so a note that
                     // starts 300 samples into the chunk really starts there.
                     let mut pos = 0;
@@ -1378,6 +1392,7 @@ impl Host {
                             } else {
                                 &audio_in[pos..offset]
                             };
+                            inst.set_position(position(pos));
                             inst.process(input, &mut buf[pos..offset]);
                             pos = offset;
                         }
@@ -1389,6 +1404,7 @@ impl Host {
                         } else {
                             &audio_in[pos..]
                         };
+                        inst.set_position(position(pos));
                         inst.process(input, &mut buf[pos..]);
                     }
                 } else {

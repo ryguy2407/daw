@@ -291,25 +291,37 @@ fn main() -> ExitCode {
             tail,
             sample_rate,
             out,
-        } => load_song(
-            midi.as_deref(),
-            transpose,
-            tempo,
-            instruments::find(&id).is_some_and(|i| i.drums),
-        )
-        .and_then(|song| {
-            let input = match input {
-                Some(path) => load_input(&path, sample_rate)?,
-                None => Vec::new(),
+        } => {
+            let info = instruments::find(&id);
+            // An instrument that plays by itself (the Drummer) gets the transport
+            // running for 8 bars instead of a demo pattern.
+            let plays_itself = info.is_some_and(|i| i.plays_itself()) && midi.is_none();
+            let bpm = tempo.unwrap_or(120.0).clamp(20.0, 400.0);
+            let song = if plays_itself {
+                Ok(Song::from_pattern(&[], bpm))
+            } else {
+                load_song(
+                    midi.as_deref(),
+                    transpose,
+                    tempo,
+                    info.is_some_and(|i| i.drums),
+                )
             };
-            let opts = RenderOptions {
-                song: &song,
-                input: &input,
-                tail,
-                sample_rate,
-            };
-            render_instrument(&id, preset.as_deref(), &opts, &out)
-        }),
+            song.and_then(|song| {
+                let input = match input {
+                    Some(path) => load_input(&path, sample_rate)?,
+                    None => Vec::new(),
+                };
+                let opts = RenderOptions {
+                    song: &song,
+                    input: &input,
+                    tail,
+                    sample_rate,
+                    play: plays_itself.then_some((32.0 * 60.0 / bpm, bpm)),
+                };
+                render_instrument(&id, preset.as_deref(), &opts, &out)
+            })
+        }
         Command::Effect {
             id,
             preset,
@@ -634,6 +646,9 @@ struct RenderOptions<'a> {
     input: &'a [f32],
     tail: f64,
     sample_rate: u32,
+    /// Run the transport for this many seconds at this tempo (BPM), for instruments
+    /// that play by themselves; then stop (the tail rings out after).
+    play: Option<(f64, f64)>,
 }
 
 fn write_demo_midi(tempo: f64, transpose: i32, out: &Path) -> Result<bool, String> {
@@ -736,7 +751,12 @@ fn render_one(
         .iter()
         .map(|&(t, e)| ((t * sr).round() as usize, e))
         .collect();
-    let last = events.last().map_or(0, |e| e.0).max(opts.input.len());
+    let play_until = opts.play.map(|(secs, _)| (secs * sr).round() as usize);
+    let last = events
+        .last()
+        .map_or(0, |e| e.0)
+        .max(opts.input.len())
+        .max(play_until.unwrap_or(0));
     let total = last + (tail * sr) as usize;
     let mut audio = vec![0.0f32; total];
     // Pad the input with silence to the full length, so the instrument sees input
@@ -751,6 +771,10 @@ fn render_one(
     let max_voices = inst.max_voices();
     let shared = HostShared::new();
     let mut host = Host::new(Some(inst), shared.clone(), sample_rate as f32);
+    if let Some((_, bpm)) = opts.play {
+        shared.send(engine::Command::SetTempo(bpm));
+        shared.send(engine::Command::Play);
+    }
     let mut voice_samples = 0usize;
     let mut peak_voices = 0;
     let start = Instant::now();
@@ -766,7 +790,13 @@ fn render_one(
                 });
                 next += 1;
             }
-            let until = events.get(next).map_or(total, |e| e.0.min(total));
+            if play_until == Some(pos) {
+                shared.send(engine::Command::Stop);
+            }
+            let mut until = events.get(next).map_or(total, |e| e.0.min(total));
+            if let Some(stop) = play_until.filter(|&s| s > pos) {
+                until = until.min(stop);
+            }
             let end = (pos + BLOCK).min(until).max(pos + 1).min(total);
             let block_in = if input.is_empty() {
                 &[][..]
