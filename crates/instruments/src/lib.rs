@@ -3,6 +3,8 @@
 //! To add an instrument: write `src/my_synth.rs` exposing a `pub const INFO`, then add
 //! `mod my_synth;` and `my_synth::INFO` below. No UI or engine changes needed.
 
+use std::sync::Arc;
+
 use engine::{Instrument, Preset};
 
 mod common;
@@ -10,6 +12,8 @@ mod drums;
 mod epiano;
 mod fm;
 pub mod groove;
+pub mod kit;
+pub mod sfz;
 mod subtractive;
 mod vocoder;
 
@@ -35,7 +39,14 @@ pub struct InstrumentInfo {
     /// Two parameters to play together on an X/Y pad (dragging moves both), shown
     /// first in the app with a few related knobs beside it.
     pub xy_pad: Option<XyPad>,
+    /// Can play a sampled kit ([`kit::SampleKit`], loaded from an SFZ file): builds
+    /// an instance that plays it (the app shows a Kit picker). Call off the audio
+    /// thread.
+    pub create_with_kit: Option<CreateWithKit>,
 }
+
+/// Builds an instrument playing a sampled kit (see [`InstrumentInfo::create_with_kit`]).
+pub type CreateWithKit = fn(sample_rate: f32, kit: Arc<kit::SampleKit>) -> Box<dyn Instrument>;
 
 /// An X/Y pad: two parameters as one square, like a performance control.
 pub struct XyPad {
@@ -53,6 +64,23 @@ impl InstrumentInfo {
     /// Plays by itself while the song plays (needs the transport running to sound).
     pub fn plays_itself(&self) -> bool {
         self.make_clip.is_some()
+    }
+
+    /// Can play sampled kits.
+    pub fn uses_kits(&self) -> bool {
+        self.create_with_kit.is_some()
+    }
+
+    /// A new instance, playing `kit` if it has one and the instrument can.
+    pub fn build(
+        &self,
+        sample_rate: f32,
+        kit: Option<&Arc<kit::SampleKit>>,
+    ) -> Box<dyn Instrument> {
+        match (self.create_with_kit, kit) {
+            (Some(create), Some(kit)) => create(sample_rate, kit.clone()),
+            _ => (self.create)(sample_rate),
+        }
     }
 }
 

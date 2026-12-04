@@ -19,6 +19,7 @@ mod audio_loop;
 mod clicks;
 mod effect;
 mod groove;
+mod kit;
 mod pattern;
 mod session;
 mod set;
@@ -93,6 +94,9 @@ enum Command {
         /// Shift the notes up or down in semitones (e.g. -24 for bass sounds).
         #[arg(long, default_value_t = 0, allow_negative_numbers = true)]
         transpose: i32,
+        /// Play this sampled kit (.sfz), for instruments that can (drums, drummer).
+        #[arg(long, short)]
+        kit: Option<PathBuf>,
         /// Tempo of the demo pattern in BPM [default: 120].
         #[arg(long)]
         tempo: Option<f64>,
@@ -261,6 +265,13 @@ enum Command {
         #[arg(long, short)]
         out: PathBuf,
     },
+    /// Write a small sampled drum kit (.sfz + WAVs) made from the modelled Drums,
+    /// for testing `--kit` and the app's Kit picker.
+    DemoKit {
+        /// Output directory.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
     /// List instruments, their parameters and presets.
     List,
     /// Analyse an existing WAV file with the same automatic checks.
@@ -287,6 +298,7 @@ fn main() -> ExitCode {
             midi,
             input,
             transpose,
+            kit,
             tempo,
             tail,
             sample_rate,
@@ -312,9 +324,14 @@ fn main() -> ExitCode {
                     Some(path) => load_input(&path, sample_rate)?,
                     None => Vec::new(),
                 };
+                let kit = match kit {
+                    Some(path) => Some(load_kit(&path)?),
+                    None => None,
+                };
                 let opts = RenderOptions {
                     song: &song,
                     input: &input,
+                    kit,
                     tail,
                     sample_rate,
                     play: plays_itself.then_some((32.0 * 60.0 / bpm, bpm)),
@@ -353,6 +370,7 @@ fn main() -> ExitCode {
             out,
         } => set::export(&file, scene, bars, arrangement, sample_rate, &out),
         Command::DemoProject { out } => set::write_demo(&out),
+        Command::DemoKit { out } => kit::write(&out),
         Command::DemoMidi {
             tempo,
             transpose,
@@ -644,11 +662,33 @@ struct RenderOptions<'a> {
     song: &'a Song,
     /// Mono input audio at `sample_rate`; empty = no input.
     input: &'a [f32],
+    /// A sampled kit to play (instruments that can).
+    kit: Option<Arc<instruments::kit::SampleKit>>,
     tail: f64,
     sample_rate: u32,
     /// Run the transport for this many seconds at this tempo (BPM), for instruments
     /// that play by themselves; then stop (the tail rings out after).
     play: Option<(f64, f64)>,
+}
+
+/// Load a sampled kit and say what's in it.
+fn load_kit(path: &Path) -> Result<Arc<instruments::kit::SampleKit>, String> {
+    let start = Instant::now();
+    let loaded = instruments::kit::SampleKit::load(path)?;
+    for w in &loaded.warnings {
+        eprintln!("warning: {w}");
+    }
+    let kit = loaded.kit;
+    let notes = kit.covers.iter().filter(|&&c| c).count();
+    println!(
+        "Kit '{}': {} regions, {} samples ({:.1} MB) on {notes} notes, loaded in {:.0} ms",
+        kit.name,
+        kit.regions.len(),
+        kit.samples.len(),
+        kit.megabytes(),
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(Arc::new(kit))
 }
 
 fn write_demo_midi(tempo: f64, transpose: i32, out: &Path) -> Result<bool, String> {
@@ -705,7 +745,10 @@ fn render_one(
         sample_rate,
         ..
     } = *opts;
-    let mut inst = (info.create)(sample_rate as f32);
+    if opts.kit.is_some() && !info.uses_kits() {
+        return Err(format!("'{}' can't play sampled kits (--kit)", info.id));
+    }
+    let mut inst = info.build(sample_rate as f32, opts.kit.as_ref());
     match preset {
         // A saved preset file (e.g. from the app's presets folder).
         Some(path) if path.to_lowercase().ends_with(".json") => {

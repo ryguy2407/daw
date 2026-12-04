@@ -3,6 +3,7 @@ mod controller;
 mod fx;
 mod input;
 mod keys;
+mod kits;
 mod knob;
 mod meter;
 mod midi;

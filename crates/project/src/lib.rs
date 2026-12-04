@@ -145,6 +145,10 @@ pub struct Device {
     pub params: BTreeMap<String, f32>,
     /// Effects can be switched off (bypassed).
     pub enabled: bool,
+    /// A sampled kit (.sfz file) the instrument plays, for those that can (Drums).
+    /// Where it was on this computer: a kit isn't copied into the project.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kit: Option<PathBuf>,
 }
 
 impl Default for Device {
@@ -154,6 +158,7 @@ impl Default for Device {
             preset: None,
             params: BTreeMap::new(),
             enabled: true,
+            kit: None,
         }
     }
 }
@@ -170,6 +175,7 @@ impl Device {
                 .map(|(d, &v)| (d.key.to_string(), v))
                 .collect(),
             enabled: true,
+            kit: None,
         }
     }
 
@@ -716,6 +722,16 @@ mod tests {
         assert_eq!(p.beats_per_bar, 4);
         assert_eq!(p.tracks[0].volume_db, -3.0);
         assert!(p.tracks[0].instrument.is_none());
+    }
+
+    #[test]
+    fn a_kit_path_is_saved_only_when_there_is_one() {
+        let mut d = Device::new("drums", DEFS, &[500.0, 0.8], None);
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("kit"), "{json}");
+        d.kit = Some(PathBuf::from("Kits/Rock Kit/Rock Kit.sfz"));
+        let back: Device = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(back, d);
     }
 
     #[test]

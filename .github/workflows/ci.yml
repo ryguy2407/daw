@@ -63,6 +63,10 @@ jobs:
         run: cargo run -p render-cli -- instrument drummer --preset all --out renders/drummer-${{ runner.os }}
       - name: Generate and render the density x complexity grid of beats and check them
         run: cargo run -p render-cli -- groove --grid --fills 1 --humanize 1 --swing 0.3 --out renders/groove-${{ runner.os }}
+      - name: Make the demo sample kit (SFZ + 24-bit WAVs) and play it with the Drummer
+        run: |
+          cargo run -p render-cli -- demo-kit --out renders/kit-${{ runner.os }}
+          cargo run -p render-cli -- instrument drummer --kit "renders/kit-${{ runner.os }}/Demo Kit.sfz" --preset "Driving Rock" --out renders/kit-drummer-${{ runner.os }}.wav
 
       # Vocoder: synthetic voice + matching chords, through the 8-bit vocoder.
       - name: Write test voice

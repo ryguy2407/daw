@@ -67,7 +67,9 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 Drum machine plan (agreed 2026-12, user: both sound sources, both beat routes, Rock/Pop style first):
 (1) synthesised kit `drums` on General MIDI notes ✅ (2) beat generator `instruments::groove`: style + Density
 (sparse→dense) × Complexity (simple→complex), accents, ghost notes, fills, humanised timing/velocity ✅ (3) "Drummer" instrument plays
-the beat in time with the transport + "Make clip" ✅ (4) generic X/Y pad (Density × Complexity) ✅ (5) sample kits: load a folder of WAVs with velocity layers.
+the beat in time with the transport + "Make clip" ✅ (4) generic X/Y pad (Density × Complexity) ✅ (5) sample kits ✅ (SFZ, decided
+2026-12, user: SFZ rather than a folder naming rule; the Kit picker sits on Drums and Drummer). The drum
+machine plan is done.
 Arrangement plan: (1) engine lanes + PlayFrom + Back to Arrangement, project save/load/export,
 `render project --arrangement` ✅ (2) app Arrangement View: Session/Arrangement switch (Tab), ruler +
 start marker, lanes, move/trim/loop/duplicate/delete clips, right-click insert, "Add scene at the end",
@@ -222,7 +224,8 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
 - `project`: `Project` (serde, `#[serde(default)]` everywhere so old sets load; `FORMAT_VERSION` 1; tempo,
   beats/bar, metronome, launch quantize, count-in, record bars, master dB, `tracks: Vec<Track>` (instrument:
   `Option<Device>` (None = audio track), monitor, volume/pan/mute/solo, sends_db, effects, `clips: Vec<Slot{scene,
-  clip}>`), `returns`), `Device{id, preset name, params key→value, enabled}` (`Device::new(id, defs, values,
+  clip}>`), `returns`), `Device{id, preset name, params key→value, enabled, kit: Option<PathBuf> (absolute, where the
+  .sfz was on this computer; not copied into the set; omitted when None)}` (`Device::new(id, defs, values,
   preset)`, `values(defs)` clamps + defaults + unknown keys), `ClipData` (`Midi{name,length,notes}` |
   `Audio{name,length,bpm,file, #[serde(skip)] data}`). A project = folder `projects_dir()` (Documents/DAW
   Projects, else data dir) `/<name>/<name>.dawset` + `Samples/trackN-sceneM.wav` (mono float). `save` writes
@@ -281,6 +284,20 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `InstrumentInfo.xy_pad: Option<XyPad{x, y (param keys), x_ends, y_ends (labels), beside (keys of knobs
   shown next to it)}>` (test: keys exist, no repeats); Drummer: density × complexity, beside = the other
   beat dials.
+  Sampled kits: `sfz` (pub, parser: `<control>` default_path/note_offset, `<global>/<master>/<group>/
+  <region>` inheritance, `#define`, `#include`, comments, values with spaces; sample, key/lokey/hikey/
+  pitch_keycenter/pitch_keytrack, lovel/hivel, seq_length/seq_position, lorand/hirand, group/off_by/
+  off_mode, volume, amplitude, amp_veltrack, tune, transpose, offset, end; unknown opcodes reported once,
+  harmless ones (`QUIET`) not) and `kit` (pub: `SampleKit::load(path)` → `Loaded{kit, warnings}` (WAV only,
+  mixed to mono, own rate; missing samples skip their regions), `covers[128]`, `megabytes`; `KitPlayer`
+  (real-time: fixed `KIT_VOICES` 48, per-key round-robin counter, `Noise` for lorand, choke fades 5 ms
+  fast / 60 ms normal, only voices started before this hit; stealing fades the oldest 2 ms, reuses the
+  most faded; linear interpolation at sample rate ratio × tuning; `render(out, gains[(start,end)], scale)`
+  ramps a level knob per voice). `InstrumentInfo.create_with_kit: Option<CreateWithKit>` + `uses_kits()`
+  + `build(sr, Option<&Arc<SampleKit>>)` (use `build` wherever an instrument may have a kit). `Drums::
+  with_kit`: a kit plays the notes it covers (level knob by `group_for(piece)`, `G_OTHER` = none),
+  modelled pieces play the rest; `KIT_GAIN` 0.3 (÷ `OUT_GAIN`) puts a normalised kit level with the
+  models. Kit swap = a fresh instrument (`SetInstrument`); old one freed on the UI thread.
   `groove` (pub, beat generator): `Groove{style, density, complexity, fills, humanize, swing, ride, take}`,
   `generate(&g, bar, &mut Bar)` fills a fixed `Bar` (`MAX_HITS` 96, `Hit{beat 0..4, note, velocity}`, sorted
   with `sort_unstable_by` = no alloc, audio-thread safe; `render groove` proves it under `assert_no_alloc`).
@@ -361,7 +378,12 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `DAW_OPEN=x.dawset` opens a set first; `DAW_WINDOW_SIZE=1000x1150` for a taller window). `xy_pad.rs`
   (pad widget: click/drag sets both params via `from_normalized`, up = high, double-click = defaults,
   guides + accent dot, ends labelled; pure `to_unit`/`to_point` tested); `track.rs` draws an instrument's
-  pad + `beside` knobs (rows of 3) first, then its other knobs. `theme.rs`: Live-like dark look (`apply` at startup: charcoal
+  pad + `beside` knobs (rows of 3) first, then its other knobs. `kits.rs` (`KitSlot` per track: `path`
+  (kept if loading failed, so saving keeps it), `kit`, background `load` (thread + mpsc), `poll` each
+  frame (`TrackUi::poll_kit` → `send_instrument`), Kit row: "Modelled" + .sfz files in the data dir
+  `kits/` folder (3 levels deep, `label` = top folder / file), Kits folder button, drop an .sfz on the
+  window; Drums ↔ Drummer keeps the kit). `project::render::load_kit` loads a set's kits once each
+  (missing → warning, modelled kit). `theme.rs`: Live-like dark look (`apply` at startup: charcoal
   panels, two-tone grey buttons with dark outlines; orange `ACCENT` = on/selected via `selection`, `TRACK_ON`
   yellow activator (track number, = not muted), `SOLO` blue "S", `RECORD` red, `PLAY` green; `toggle`,
   `lit_button`, `SELECTED_SURFACE` for the selected track column/lane header). Use theme colours for new UI. UI keeps its own copy
@@ -382,7 +404,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `render audio-loop --input v.wav` (`audio_loop.rs`:
   records 2 bars of input into an audio clip over the Bass clip, checks the take equals the input sample for
   sample, loops it 3x), `render metronome [--bpm --beats-per-bar --bars]` (clicks through the Host in odd block sizes, checks each click
-  lands within half a sample of its beat), `render groove [--density --complexity --fills --humanize --swing --ride --take --bars --tempo --preset] [--grid] --out` (`groove.rs`: generated beat on the Drums kit + .mid + text drum notation of bar 1 and the first fill; `--grid` = 3×3 sparse/medium/dense × simple/medium/complex), `render demo-midi --out x.mid`, drum instruments (`InstrumentInfo.drums`) get `pattern::drum_demo()` (rock beat + fill, ride + ghost notes, side stick, then each drum soft/hard) instead of the melodic demo, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
+  lands within half a sample of its beat), `render groove [--density --complexity --fills --humanize --swing --ride --take --bars --tempo --preset] [--grid] --out` (`groove.rs`: generated beat on the Drums kit + .mid + text drum notation of bar 1 and the first fill; `--grid` = 3×3 sparse/medium/dense × simple/medium/complex), `render demo-midi --out x.mid`, `render demo-kit --out dir` (`kit.rs`: the modelled Drums
+sampled into `Demo Kit.sfz` + `samples/*.wav`, 24-bit stereo 44.1 kHz, 3 velocity layers × 2 round robins,
+hat choke; exercises the whole kit path), `render instrument drums|drummer --kit x.sfz`, drum instruments (`InstrumentInfo.drums`) get `pattern::drum_demo()` (rock beat + fill, ride + ghost notes, side stick, then each drum soft/hard) instead of the melodic demo, `render test-voice --out v.wav` (formant-synthesised sung + spoken syllables
   with known pitches, plus `v.mid` chords; `voice.rs`), `render list`,
   `render check file.wav`; writes 32-bit float
   WAV, reads it back, checks silence/NaN/clipping/DC/clicks (`clicks.rs`: second-difference spikes 4x sharper than

@@ -38,6 +38,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
     drums: false,
     make_clip: None,
     xy_pad: None,
+    create_with_kit: None,
 };
 
 const MAX_VOICES: usize = 8;

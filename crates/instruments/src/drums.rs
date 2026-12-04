@@ -19,9 +19,12 @@
 use dsp::{DcBlocker, Decay, Mallet, Noise, Resonator, Svf, SvfCoeffs};
 use engine::{ClipNote, Curve, Instrument, MidiClip, ParamDef, Preset, SongPosition, Unit};
 
+use std::sync::Arc;
+
 use crate::InstrumentInfo;
 use crate::common::{db_to_gain, p};
 use crate::groove::{self, Bar, Groove, STYLE_LABELS, Style};
+use crate::kit::{KitPlayer, SampleKit};
 
 pub const INFO: InstrumentInfo = InstrumentInfo {
     id: "drums",
@@ -33,6 +36,7 @@ pub const INFO: InstrumentInfo = InstrumentInfo {
     drums: true,
     make_clip: None,
     xy_pad: None,
+    create_with_kit: Some(|sr, kit| Box::new(Drums::with_kit(sr, false, Some(kit)))),
 };
 
 /// The same kit with a drummer: it plays a beat by itself while the song plays
@@ -56,6 +60,7 @@ pub const DRUMMER_INFO: InstrumentInfo = InstrumentInfo {
         y_ends: ("Simple", "Complex"),
         beside: &["style", "fills", "humanize", "swing", "keep_time", "take"],
     }),
+    create_with_kit: Some(|sr, kit| Box::new(Drums::with_kit(sr, true, Some(kit)))),
 };
 
 const KICK_TUNE: usize = 0;
@@ -1070,6 +1075,24 @@ const G_SNARE: usize = 1;
 const G_TOMS: usize = 2;
 const G_HAT: usize = 3;
 const G_CYMBALS: usize = 4;
+/// Sampled sounds on notes outside the General MIDI kit: no level knob.
+const G_OTHER: usize = 5;
+
+/// A sampled kit's level. Kits' samples are usually normalised near full scale;
+/// this puts a typical kit about level with the modelled one (and leaves room for
+/// several hits at once).
+const KIT_GAIN: f32 = 0.3;
+
+fn group_for(piece: Option<Piece>) -> usize {
+    match piece {
+        Some(Piece::Kick) => G_KICK,
+        Some(Piece::Snare | Piece::SideStick) => G_SNARE,
+        Some(Piece::FloorTom | Piece::MidTom | Piece::HighTom) => G_TOMS,
+        Some(Piece::Hat(_)) => G_HAT,
+        Some(Piece::Crash | Piece::Ride | Piece::Bell) => G_CYMBALS,
+        None => G_OTHER,
+    }
+}
 
 pub struct Drums {
     sample_rate: f32,
@@ -1104,10 +1127,17 @@ pub struct Drums {
     dc: DcBlocker,
     /// Samples until the next check for finished pieces.
     check: u32,
+    /// A sampled kit: plays the notes it has; the modelled pieces play the rest.
+    kit: Option<KitPlayer>,
 }
 
 impl Drums {
     pub fn new(sample_rate: f32, drummer: bool) -> Self {
+        Self::with_kit(sample_rate, drummer, None)
+    }
+
+    /// Optionally playing a sampled kit (the modelled kit fills in what it lacks).
+    pub fn with_kit(sample_rate: f32, drummer: bool, kit: Option<Arc<SampleKit>>) -> Self {
         let tom = || {
             Modal::new(
                 &HEAD_RATIOS[..5],
@@ -1148,6 +1178,7 @@ impl Drums {
             dice: Noise::new(97),
             dc: DcBlocker::new(sample_rate),
             check: 0,
+            kit: kit.map(KitPlayer::new),
         };
         for (i, p) in params.iter().enumerate() {
             d.set_param(i, p.default);
@@ -1353,6 +1384,19 @@ impl Drums {
         if self.bell.active {
             add(out, cym_l, step, || self.bell.tick(sr));
         }
+        if let Some(kit) = &mut self.kit {
+            let ramp = |r: Ramp| (r.current, r.target);
+            let gains = [
+                ramp(kick_l),
+                ramp(snare_l),
+                ramp(toms_l),
+                ramp(hat_l),
+                ramp(cym_l),
+                (1.0, 1.0),
+            ];
+            // (Divided by OUT_GAIN: that's the modelled kit's headroom, applied below.)
+            kit.render(out, &gains, KIT_GAIN / OUT_GAIN);
+        }
         let vol = self.volume;
         let d = (vol.target - vol.current) * step;
         let mut g = vol.current;
@@ -1450,8 +1494,14 @@ impl Instrument for Drums {
     }
 
     fn note_on(&mut self, note: u8, velocity: f32) {
-        if let Some(piece) = piece_for(note) {
-            self.hit(piece, velocity.clamp(0.0, 1.0));
+        let velocity = velocity.clamp(0.0, 1.0);
+        let piece = piece_for(note);
+        if let Some(kit) = &mut self.kit
+            && kit.covers(note)
+        {
+            kit.hit(note, velocity, self.sample_rate, group_for(piece));
+        } else if let Some(piece) = piece {
+            self.hit(piece, velocity);
         }
     }
 
@@ -1525,11 +1575,14 @@ impl Instrument for Drums {
         self.ride.reset();
         self.bell.reset();
         self.dc.reset();
+        if let Some(kit) = &mut self.kit {
+            kit.reset();
+        }
     }
 
     fn max_voices(&self) -> usize {
-        // One per piece.
-        10
+        // One per piece, plus the sampled kit's.
+        10 + self.kit.as_ref().map_or(0, |_| crate::kit::KIT_VOICES)
     }
 
     fn active_voices(&self) -> usize {
@@ -1548,6 +1601,7 @@ impl Instrument for Drums {
         .iter()
         .filter(|&&a| a)
         .count()
+            + self.kit.as_ref().map_or(0, KitPlayer::active_voices)
     }
 }
 
@@ -1692,6 +1746,55 @@ mod tests {
         });
         kit.process(&[], &mut out);
         assert_eq!(peak(&out), 0.0);
+    }
+
+    #[test]
+    fn a_sampled_kit_plays_its_notes_and_the_model_plays_the_rest() {
+        use crate::kit::{KitRegion, KitSample};
+        let region = KitRegion {
+            sample: 0,
+            start: 0,
+            end: 4800,
+            lokey: 36,
+            hikey: 36,
+            lovel: 1,
+            hivel: 127,
+            seq_length: 1,
+            seq_position: 1,
+            lorand: 0.0,
+            hirand: 1.0,
+            group: 0,
+            off_by: None,
+            off_fast: true,
+            gain: 1.0,
+            veltrack: 0.0,
+            semitones: 0.0,
+            keycenter: 36,
+            keytrack: 0.0,
+        };
+        let mut covers = [false; 128];
+        covers[36] = true;
+        let kit = Arc::new(SampleKit {
+            name: "test".into(),
+            path: Default::default(),
+            samples: vec![KitSample {
+                data: vec![0.5; 4800].into_boxed_slice(),
+                rate: SR,
+            }],
+            regions: vec![region],
+            covers,
+        });
+        let mut d = Drums::with_kit(SR, false, Some(kit));
+        d.note_on(36, 1.0);
+        assert!(!d.kick.active(), "the kit's kick plays, not the model's");
+        let out = render(&mut d, 2400);
+        // A constant sample through the DC blocker: starts at its level.
+        assert!((out[1] - 0.5 * KIT_GAIN).abs() < 0.01, "{}", out[1]);
+        d.note_on(38, 1.0);
+        assert!(d.snare.active(), "no snare in the kit: the model plays it");
+        assert_eq!(d.active_voices(), 2);
+        d.reset();
+        assert_eq!(d.active_voices(), 0);
     }
 
     #[test]

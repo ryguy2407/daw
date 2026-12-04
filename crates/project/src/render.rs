@@ -1,12 +1,15 @@
 //! Turning a project into sound: build an engine from it, and render scenes offline
 //! ("export"). Used by the app's Export and by `render project`.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use engine::{
     AudioClip, Clip, Command, Host, HostShared, Lane, MAX_RETURNS, MAX_SCENES, MAX_TRACKS,
     MidiClip, Placement, Quantize, return_channel,
 };
+
+use instruments::kit::SampleKit;
 
 use crate::{ClipData, Device, Placed, Project};
 
@@ -104,10 +107,48 @@ pub fn lane(placed: &[Placed]) -> Option<Box<Lane>> {
     (!lane.is_empty()).then(|| Box::new(lane))
 }
 
+/// Sampled kits loaded so far (a kit used on two tracks is loaded once).
+type Kits = Vec<(PathBuf, Arc<SampleKit>)>;
+
+/// The device's sampled kit, loaded (or None, with a warning, if it can't be).
+pub fn load_kit(
+    path: &Path,
+    kits: &mut Kits,
+    warnings: &mut Vec<String>,
+) -> Option<Arc<SampleKit>> {
+    if let Some((_, kit)) = kits.iter().find(|(p, _)| p == path) {
+        return Some(kit.clone());
+    }
+    match SampleKit::load(path) {
+        Ok(loaded) => {
+            let name = &loaded.kit.name;
+            warnings.extend(loaded.warnings.iter().map(|w| format!("Kit '{name}': {w}")));
+            let kit = Arc::new(loaded.kit);
+            kits.push((path.to_path_buf(), kit.clone()));
+            Some(kit)
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "Kit not loaded, playing the modelled kit instead: {e}"
+            ));
+            None
+        }
+    }
+}
+
 /// A new instrument with a saved device's settings (None if there's no such one).
-fn instrument(d: &Device, sr: f32) -> Option<Box<dyn engine::Instrument>> {
+fn instrument(
+    d: &Device,
+    sr: f32,
+    kits: &mut Kits,
+    warnings: &mut Vec<String>,
+) -> Option<Box<dyn engine::Instrument>> {
     let info = instruments::find(&d.id)?;
-    let mut inst = (info.create)(sr);
+    let kit = match &d.kit {
+        Some(path) if info.uses_kits() => load_kit(path, kits, warnings),
+        _ => None,
+    };
+    let mut inst = info.build(sr, kit.as_ref());
     let (values, _) = d.values(inst.params());
     for (id, v) in values.into_iter().enumerate() {
         inst.set_param(id, v);
@@ -155,9 +196,10 @@ pub fn build_host(p: &Project, sample_rate: f32) -> (Host, Arc<HostShared>, Vec<
     let shared = HostShared::new();
     let mut host = Host::new(None, shared.clone(), sr);
     let mut warnings = Vec::new();
+    let mut kits = Kits::new();
     for (slot, t) in p.tracks.iter().take(MAX_TRACKS).enumerate() {
         if let Some(d) = &t.instrument {
-            match instrument(d, sr) {
+            match instrument(d, sr, &mut kits, &mut warnings) {
                 Some(inst) => {
                     host.set_instrument(slot, Some(inst));
                 }

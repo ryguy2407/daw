@@ -3172,6 +3172,7 @@ dependencies = [
  "dsp",
  "effects",
  "engine",
+ "hound",
  "instruments",
  "midly",
  "project",

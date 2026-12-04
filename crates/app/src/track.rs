@@ -9,6 +9,7 @@ use engine::{Clip, Command, Host, HostShared, Lane, MAX_RETURNS, MidiClip, Place
 use instruments::{INSTRUMENTS, InstrumentInfo};
 
 use crate::fx::EffectUi;
+use crate::kits::{KitSlot, Pick};
 use crate::knob::knob;
 use crate::meter::Meter;
 use crate::platform;
@@ -61,6 +62,8 @@ pub struct TrackUi {
     pub effects: Vec<EffectUi>,
     /// Send level (dB) to each return; [`MIN_DB`] = off.
     pub sends_db: [f32; MAX_RETURNS],
+    /// A sampled kit, for instruments that can play one.
+    pub kit: KitSlot,
 }
 
 impl TrackUi {
@@ -85,6 +88,7 @@ impl TrackUi {
             meter: Meter::default(),
             effects: Vec::new(),
             sends_db: [MIN_DB; MAX_RETURNS],
+            kit: KitSlot::default(),
         };
         t.reset_values();
         t.refresh_user_presets();
@@ -183,7 +187,7 @@ impl TrackUi {
         if self.audio {
             return None;
         }
-        let mut inst = (self.instrument.create)(sample_rate);
+        let mut inst = self.instrument.build(sample_rate, self.kit.kit.as_ref());
         for (id, &v) in self.values.iter().enumerate() {
             inst.set_param(id, v);
         }
@@ -198,6 +202,9 @@ impl TrackUi {
     ) {
         self.audio = false;
         self.instrument = info;
+        if !info.uses_kits() {
+            self.kit.clear(); // (switching Drums <-> Drummer keeps it)
+        }
         self.preset = None;
         self.save_name = None;
         self.reset_values();
@@ -504,6 +511,18 @@ impl TrackUi {
             ui.weak(msg);
         }
 
+        if self.instrument.uses_kits() {
+            match self.kit.ui(ui, self.slot) {
+                Some(Pick::Load(path)) => self.kit.load(path),
+                Some(Pick::Modelled) => {
+                    self.kit.clear();
+                    if let Some(sr) = sample_rate {
+                        self.send_instrument(shared, sr);
+                    }
+                }
+                None => {}
+            }
+        }
         ui.add_space(8.0);
         // Knobs are generated from the instrument's parameter list. They wrap onto new
         // rows as the window narrows, which suits tiling window managers.
@@ -563,7 +582,12 @@ impl TrackUi {
     pub fn to_file(&self, warnings: &mut Vec<String>) -> project::Track {
         let instrument = (!self.audio).then(|| {
             let preset = self.preset.and_then(|c| self.preset_name(c));
-            project::Device::new(self.instrument.id, self.params, &self.values, preset)
+            let mut device =
+                project::Device::new(self.instrument.id, self.params, &self.values, preset);
+            if self.instrument.uses_kits() {
+                device.kit = self.kit.path.clone();
+            }
+            device
         });
         let mut clips = Vec::new();
         for (scene, clip) in self.clips.iter().enumerate() {
@@ -616,6 +640,11 @@ impl TrackUi {
                             .map(PresetChoice::Factory)
                             .or_else(|| user().map(PresetChoice::User))
                     });
+                    if let Some(path) = d.kit.clone().filter(|_| info.uses_kits()) {
+                        // Plays the modelled kit until this has loaded.
+                        track.kit.path = Some(path.clone());
+                        track.kit.load(path);
+                    }
                 }
                 None => warnings.push(format!(
                     "Track {}: unknown instrument '{}', using {}",
@@ -657,6 +686,16 @@ impl TrackUi {
             .arrangement
             .sort_by(|a, b| a.start.total_cmp(&b.start));
         track
+    }
+
+    /// Check on a kit being loaded; once it's ready, the instrument is rebuilt to
+    /// play it.
+    pub fn poll_kit(&mut self, shared: &HostShared, sample_rate: Option<f32>) {
+        if self.kit.poll()
+            && let Some(sr) = sample_rate
+        {
+            self.send_instrument(shared, sr);
+        }
     }
 
     /// Update the meter from the audio thread's peaks (`now` in seconds).

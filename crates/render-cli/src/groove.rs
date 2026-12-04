@@ -63,6 +63,7 @@ fn render_one(opts: &Options, out: &Path) -> Result<bool, String> {
     let render = crate::RenderOptions {
         song: &song,
         input: &[],
+        kit: None,
         tail: 3.0,
         sample_rate: opts.sample_rate,
         play: None,
