@@ -359,11 +359,10 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `lit_button`, `SELECTED_SURFACE` for the selected track column/lane header). Use theme colours for new UI. UI keeps its own copy
   of param values and only talks to the audio thread via `Command`s. MIDI events apply at buffer start (not
   sample-accurate yet). `examples/list_devices.rs` diagnoses audio setups.
-- `render-cli` (binary `render`): `render project x.dawset --arrangement` exports the timeline (the demo set has one); `render tone …`, `render instrument <id> [--preset name|file.json|all]` (an instrument that `plays_itself` gets the transport
-running 8 bars (`RenderOptions.play`), then Stop, instead of a demo pattern) `render instrument <id> [--preset name|file.json|all] [--midi file.mid]
+- `render-cli` (binary `render`): `render project x.dawset --arrangement` exports the timeline (the demo set has one); `render tone …`, `render instrument <id> [--preset name|file.json|all] [--midi file.mid]
   [--input file.wav] [--transpose n]` (`--input` = mono audio_in via `Host::process_with_input`, resampled by
   `input.rs`, padded to full length; demo pattern or MIDI file via `midly`, merged tracks, tempo map, CC64; `song.rs` turns both into
-  timed `Event`s; plays through the real `engine::Host`, splitting blocks at events = sample-accurate; CPU per voice,
+  timed `Event`s; plays through the real `engine::Host` (an instrument that `plays_itself` gets the transport running 8 bars via `RenderOptions.play`, then Stop, instead of a demo pattern), splitting blocks at events = sample-accurate; CPU per voice,
   "ends silent" check), `render session [--bpm --metronome]` (`session.rs`: 4 tracks of example
   clips, panned, sends to returns A (Hall reverb) and B (delay), 3 scenes launched just before bar lines,
   stop all; **stereo** WAV, prints L/R balance), `render effect <id> [--preset P|all] [--midi] [--input wav]` (`effect.rs`: demo pattern on the
