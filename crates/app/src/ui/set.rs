@@ -55,11 +55,18 @@ impl DawApp {
                 .map(|t| t.to_file(&mut warnings))
                 .collect(),
             returns: self.returns.iter().map(ReturnUi::to_file).collect(),
+            songwriter: Some(self.songwriter.save(&self.track_slots())),
             ..Project::default()
         };
         self.transport.save_to(&mut p);
         self.arrangement.save_to(&mut p);
         (p, warnings)
+    }
+
+    /// Each track's engine slot, in track order (how the Songwriter's part targets
+    /// are saved).
+    fn track_slots(&self) -> Vec<usize> {
+        self.tracks.iter().map(|t| t.slot).collect()
     }
 
     /// The set as text (without audio samples), for spotting unsaved changes: if it's
@@ -338,6 +345,9 @@ impl DawApp {
     fn replace_set(&mut self, tracks: Vec<TrackUi>, returns: Vec<ReturnUi>, p: &Project) {
         self.tracks = tracks;
         self.returns = returns;
+        let slots = self.track_slots();
+        self.songwriter
+            .load(p.songwriter.clone().unwrap_or_default(), &slots);
         self.transport.load_from(p);
         self.master_db = p.master_volume_db;
         self.current = 0;

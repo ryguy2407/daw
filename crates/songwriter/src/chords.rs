@@ -6,7 +6,7 @@ use engine::{ClipNote, MidiClip};
 use crate::theory::{Chord, Key, Quality, Scale, Voicing, voice};
 
 /// One chord of a progression and how long it lasts.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProgChord {
     pub chord: Chord,
     pub beats: f64,
@@ -218,7 +218,7 @@ pub const PRESETS: &[Preset] = &[
 ];
 
 /// How each chord is played.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Rhythm {
     /// One long chord (pads, organ).
     Held,

@@ -7,7 +7,7 @@ use engine::{ClipNote, MidiClip};
 use crate::chords::ProgChord;
 use crate::theory::{Chord, Key, Quality};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BassStyle {
     /// The root, held for each chord (or each bar).
     Roots,
@@ -66,7 +66,8 @@ impl BassStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct BassSettings {
     pub style: BassStyle,
     /// 0 = chord notes only; 1 = lots of passing and approach notes.

@@ -9,3 +9,4 @@ publish.workspace = true
 # Songwriter panel. Pure logic: no sound, no UI. Output is engine MIDI clips.
 [dependencies]
 engine.workspace = true
+serde.workspace = true

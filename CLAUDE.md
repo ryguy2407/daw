@@ -67,7 +67,11 @@ Adjust as needed, but keep **engine and UI separate**, and keep the DSP building
 ### Current state (Arrangement View, milestone 8: steps 1–3 done)
 Songwriter plan (agreed 2026-12, user: a Songwriter panel that writes clips onto tracks (not self-playing
 instruments); styles Pop/Rock, Cinematic/Western, Folk; chords first): (1) theory core + (2) chords ✅
-(3) bassline generator ✅ (4) melody generator ✅. The plan is done. Not saved in sets yet.
+(3) bassline generator ✅ (4) melody generator ✅. The plan is done. Saved in sets: `songwriter::Settings`
+(serde; key, sevenths, rhythm, voicing, progression, preset name, bass, melody, part targets as track
+positions; `tidied` clamps on load; `MAX_CHORDS`, `MAX_BEATS`) in `Project.songwriter: Option<_>`, read
+leniently (unreadable → None → panel defaults, the set still opens); panel `save(slots)`/`load(s, slots)`
+from `to_project`/`replace_set` (New = defaults); songwriter changes count as unsaved changes.
 `songwriter` crate: `theory` (`Scale` (Major, Minor, HarmonicMinor, Dorian, Mixolydian, Phrygian,
 PhrygianDominant; `steps`, `is_minor`), `Key{tonic pc, scale}` (`diatonic(sevenths)` by stacking thirds,
 `borrowed()` (common outside chords per major/minor), `chord_name` (flats/sharps from the key signature;

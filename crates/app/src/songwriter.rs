@@ -13,11 +13,10 @@ use songwriter::melody::{self, MELODY_STYLES, MelodySettings};
 use songwriter::theory::{
     Chord, Function, Inversion, KEY_NAMES, Key, QUALITIES, SCALES, Voicing, voice,
 };
+use songwriter::{MAX_BEATS, MAX_CHORDS, Settings};
 
 use crate::theme;
 
-/// Most chords in a progression.
-const MAX_CHORDS: usize = 16;
 const PAD: egui::Vec2 = vec2(64.0, 44.0);
 /// Pixels per beat in the progression strip.
 const BEAT_PX: f32 = 20.0;
@@ -66,15 +65,14 @@ enum Held {
 
 impl Default for SongwriterPanel {
     fn default() -> Self {
-        let preset = &PRESETS[0];
-        Self {
-            key: Key::new(0, preset.scale),
+        let mut panel = Self {
+            key: Key::new(0, PRESETS[0].scale),
             sevenths: false,
             rhythm: Rhythm::Quarters,
             voicing: Voicing::default(),
-            progression: preset.progression(),
+            progression: Vec::new(),
             selected: None,
-            preset: Some(preset.name),
+            preset: None,
             sounding: Vec::new(),
             held: None,
             bass: BassSettings::default(),
@@ -82,11 +80,54 @@ impl Default for SongwriterPanel {
             chords_to: None,
             bass_to: None,
             melody_to: None,
-        }
+        };
+        panel.load(Settings::default(), &[]);
+        panel
     }
 }
 
 impl SongwriterPanel {
+    /// The settings to save in a set. `slots` are the set's tracks' engine slots in
+    /// track order: part targets are saved as positions in that order.
+    pub fn save(&self, slots: &[usize]) -> Settings {
+        let position = |to: Option<usize>| to.and_then(|s| slots.iter().position(|&x| x == s));
+        Settings {
+            key: self.key,
+            sevenths: self.sevenths,
+            rhythm: self.rhythm,
+            voicing: self.voicing,
+            progression: self.progression.clone(),
+            preset: self.preset.map(str::to_string),
+            bass: self.bass,
+            melody: self.melody,
+            chords_to: position(self.chords_to),
+            bass_to: position(self.bass_to),
+            melody_to: position(self.melody_to),
+        }
+    }
+
+    /// Take on settings from a set (`slots` as for `save`). Anything being
+    /// auditioned is left to `audition` to release.
+    pub fn load(&mut self, s: Settings, slots: &[usize]) {
+        let s = s.tidied();
+        let slot = |to: Option<usize>| to.and_then(|i| slots.get(i).copied());
+        self.key = s.key;
+        self.sevenths = s.sevenths;
+        self.rhythm = s.rhythm;
+        self.voicing = s.voicing;
+        self.progression = s.progression;
+        self.selected = None;
+        self.preset = s
+            .preset
+            .and_then(|name| PRESETS.iter().find(|p| p.name == name))
+            .map(|p| p.name);
+        self.bass = s.bass;
+        self.melody = s.melody;
+        self.chords_to = slot(s.chords_to);
+        self.bass_to = slot(s.bass_to);
+        self.melody_to = slot(s.melody_to);
+    }
+
     /// The panel. `tracks` are the tracks parts can go to; `selected` names the
     /// selected track (pads play on it). Returns a clip when a "Make" button is
     /// pressed.
@@ -493,7 +534,7 @@ impl SongwriterPanel {
                 changed = true;
             }
             ui.label(format!("{}", p.beats));
-            if ui.small_button("+").clicked() && p.beats < 16.0 {
+            if ui.small_button("+").clicked() && p.beats < MAX_BEATS {
                 p.beats += 1.0;
                 changed = true;
             }

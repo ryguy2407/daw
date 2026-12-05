@@ -55,6 +55,21 @@ pub struct Project {
     pub loop_on: bool,
     pub tracks: Vec<Track>,
     pub returns: Vec<Return>,
+    /// The Songwriter panel's key, progression and part settings (None = the
+    /// panel's defaults; also what an unreadable section loads as, so a damaged
+    /// or newer songwriter section never stops the set from opening).
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub songwriter: Option<songwriter::Settings>,
+}
+
+/// Reads a value if it can, else None (instead of failing the whole set).
+fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 impl Default for Project {
@@ -73,6 +88,7 @@ impl Default for Project {
             loop_on: false,
             tracks: Vec::new(),
             returns: Vec::new(),
+            songwriter: None,
         }
     }
 }
@@ -506,6 +522,35 @@ impl Project {
 mod tests {
     use super::*;
     use engine::{Curve, Unit};
+
+    #[test]
+    fn songwriter_settings_round_trip() {
+        let mut sw = songwriter::Settings::default();
+        sw.key.tonic = 7;
+        sw.bass.take = 3;
+        sw.melody_to = Some(2);
+        let p = Project {
+            songwriter: Some(sw.clone()),
+            ..Project::default()
+        };
+        let json = serde_json::to_string(&p).unwrap();
+        let back: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.songwriter, Some(sw));
+    }
+
+    #[test]
+    fn unreadable_songwriter_section_still_opens_the_set() {
+        let json =
+            r#"{"tempo": 97.0, "songwriter": {"key": {"tonic": 0, "scale": "Lydian Bebop"}}}"#;
+        let p: Project = serde_json::from_str(json).unwrap();
+        assert_eq!(p.tempo, 97.0);
+        assert_eq!(p.songwriter, None);
+        // Old sets have no section at all, and a missing field takes its default.
+        let p: Project = serde_json::from_str(r#"{"tempo": 97.0}"#).unwrap();
+        assert_eq!(p.songwriter, None);
+        let p: Project = serde_json::from_str(r#"{"songwriter": {"sevenths": true}}"#).unwrap();
+        assert!(p.songwriter.unwrap().sevenths);
+    }
 
     const DEFS: &[ParamDef] = &[
         ParamDef::new(

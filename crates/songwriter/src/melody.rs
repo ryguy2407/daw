@@ -20,7 +20,7 @@ use crate::bass::dice;
 use crate::chords::ProgChord;
 use crate::theory::{Chord, Key, Quality};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MelodyStyle {
     /// Short, syncopated, repetitive: a chorus hook.
     PopHook,
@@ -136,7 +136,8 @@ impl MelodyStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct MelodySettings {
     pub style: MelodyStyle,
     /// 0 = few, long notes; 1 = busy.

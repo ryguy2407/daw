@@ -6,7 +6,7 @@
 //! any key.
 
 /// A scale (or mode): which of the 12 notes above the tonic belong to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Scale {
     Major,
     /// Natural minor (Aeolian).
@@ -105,7 +105,7 @@ pub const KEY_NAMES: [&str; 12] = [
 ];
 
 /// A key: tonic pitch class (0 = C .. 11 = B) and scale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Key {
     pub tonic: u8,
     pub scale: Scale,
@@ -294,7 +294,7 @@ impl Key {
 }
 
 /// What kind of chord: which intervals sit on the root.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Quality {
     Major,
     Minor,
@@ -431,7 +431,7 @@ impl Quality {
 }
 
 /// A chord relative to a key: root in semitones above the tonic, plus quality.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Chord {
     pub root: u8,
     pub quality: Quality,
@@ -447,7 +447,7 @@ impl Chord {
 }
 
 /// Which chord note is lowest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Inversion {
     /// Whichever moves least from the last chord (smooth "voice leading").
     Auto,
@@ -457,7 +457,8 @@ pub enum Inversion {
 }
 
 /// How a chord's notes are laid out.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Voicing {
     /// MIDI note the chord sits around (60 = middle C).
     pub center: u8,
