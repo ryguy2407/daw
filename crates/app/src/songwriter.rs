@@ -136,7 +136,7 @@ impl SongwriterPanel {
         ui: &mut egui::Ui,
         shared: &HostShared,
         tracks: &[Target],
-        selected: &str,
+        selected: &Target,
     ) -> Option<Made> {
         let mut made = None;
         let mut held = None;
@@ -169,7 +169,7 @@ impl SongwriterPanel {
                 });
             }
             target_picker(ui, "sw-chords-to", &mut self.chords_to, tracks);
-            ui.weak(format!("Pads play on {selected}."));
+            ui.weak(format!("Pads play on {}.", selected.label));
         });
         ui.add_space(8.0);
         if let Some(m) = self.bass_row(ui, tracks, enabled) {
@@ -179,7 +179,7 @@ impl SongwriterPanel {
         if let Some(m) = self.melody_row(ui, tracks, enabled) {
             made = Some(m);
         }
-        self.audition(held, shared);
+        self.audition(held, selected.slot, shared);
         made
     }
 
@@ -579,7 +579,7 @@ impl SongwriterPanel {
     }
 
     /// Start or stop sounding a held pad's chord on the selected track.
-    fn audition(&mut self, held: Option<Held>, shared: &HostShared) {
+    fn audition(&mut self, held: Option<Held>, track: usize, shared: &HostShared) {
         if held == self.held {
             return;
         }
@@ -608,7 +608,8 @@ impl SongwriterPanel {
                 .unwrap_or_default(),
         };
         for &note in &notes {
-            shared.send(Command::NoteOn {
+            shared.send(Command::NoteOnTrack {
+                track,
                 note,
                 velocity: AUDITION_VELOCITY,
             });
@@ -618,7 +619,8 @@ impl SongwriterPanel {
 
     /// Release anything still sounding (e.g. when the panel is hidden).
     pub fn release(&mut self, shared: &HostShared) {
-        self.audition(None, shared);
+        // (No notes start, so the track doesn't matter.)
+        self.audition(None, 0, shared);
     }
 }
 

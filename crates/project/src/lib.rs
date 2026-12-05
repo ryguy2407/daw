@@ -104,6 +104,9 @@ pub struct Track {
     pub pan: f32,
     pub mute: bool,
     pub solo: bool,
+    /// Record-armed: live playing goes here and Rec records here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub armed: bool,
     /// Send level (dB) to each return.
     pub sends_db: Vec<f32>,
     pub effects: Vec<Device>,
@@ -121,6 +124,7 @@ impl Default for Track {
             pan: 0.0,
             mute: false,
             solo: false,
+            armed: false,
             sends_db: Vec::new(),
             effects: Vec::new(),
             clips: Vec::new(),

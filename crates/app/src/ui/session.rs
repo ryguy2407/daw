@@ -12,6 +12,8 @@ use engine::audio_clip::FREE_RECORD_SECONDS;
 use engine::{AudioClip, Clip, ClipState, Command, MAX_TRACKS, MidiClip, RecordEvent, RecordState};
 
 use super::DawApp;
+use crate::meter::Meter;
+use crate::mixer;
 use crate::returns;
 use crate::theme;
 use crate::track::{self, SCENES};
@@ -20,9 +22,13 @@ use crate::track::{self, SCENES};
 pub(super) const TRACK_WIDTH: f32 = 130.0;
 const SCENE_WIDTH: f32 = 70.0;
 const HEADER_H: f32 = 20.0;
-/// Track on/off and solo buttons.
-const MIXER_BUTTON: egui::Vec2 = vec2(30.0, 20.0);
+/// Track on/off, solo and arm buttons.
+const MIXER_BUTTON: egui::Vec2 = vec2(36.0, 20.0);
 const CELL_H: f32 = 22.0;
+/// The volume fader and the meter beside it.
+const FADER_W: f32 = 24.0;
+const METER_W: f32 = 12.0;
+const FADER_H: f32 = 110.0;
 
 pub(super) const PLAYING: Color32 = Color32::from_rgb(70, 170, 90);
 const PLAYING_DIM: Color32 = Color32::from_rgb(40, 95, 55);
@@ -112,6 +118,8 @@ impl DawApp {
         let mut delete_cell = None;
         let mut stop_track = None;
         let mut solo_clicked = None;
+        let mut arm_clicked = None;
+        let any_armed = self.tracks.iter().any(|t| t.armed);
         let mut select_return = None;
         let can_remove = self.tracks.len() > 1;
         let rec = RecordState::unpack(self.shared.record_state.load(Ordering::Relaxed));
@@ -195,15 +203,19 @@ impl DawApp {
                                 stop_track = Some(t.slot);
                             }
                             ui.add_space(4.0);
-                            t.meter.ui(ui, TRACK_WIDTH);
+                            // Sends and pan, as small knobs.
                             ui.horizontal(|ui| {
-                                if track::volume_box(ui, &mut t.volume_db) {
-                                    self.shared.send(Command::SetTrackVolume {
-                                        track: t.slot,
-                                        gain: t.gain(),
-                                    });
+                                for (k, db) in t.sends_db.iter_mut().enumerate() {
+                                    if mixer::send_knob(ui, returns::letter(k), db) {
+                                        self.shared.send(Command::SetSend {
+                                            track: t.slot,
+                                            send: k,
+                                            gain: track::db_to_gain(*db),
+                                        });
+                                    }
                                 }
-                                if track::pan_box(ui, &mut t.pan) {
+                                ui.add_space(ui.available_width() - mixer::KNOB_SIZE.x);
+                                if mixer::pan_knob(ui, &mut t.pan) {
                                     self.shared.send(Command::SetTrackPan {
                                         track: t.slot,
                                         pan: t.pan,
@@ -238,18 +250,30 @@ impl DawApp {
                                 {
                                     solo_clicked = Some((i, ui.input(|i| i.modifiers.command)));
                                 }
-                            });
-                            ui.horizontal(|ui| {
-                                for (k, db) in t.sends_db.iter_mut().enumerate() {
-                                    if track::send_box(ui, returns::letter(k), db) {
-                                        self.shared.send(Command::SetSend {
-                                            track: t.slot,
-                                            send: k,
-                                            gain: track::db_to_gain(*db),
-                                        });
-                                    }
+                                // Arm: lit = armed; dim = nothing is armed, so the
+                                // selected track plays and records (Live's auto-arm).
+                                let auto = !any_armed && selected;
+                                let colour = if t.armed { RECORDING } else { RECORDING_DIM };
+                                let arm = theme::lit_button("●", t.armed || auto, colour);
+                                if ui
+                                    .add_sized(MIXER_BUTTON, arm)
+                                    .on_hover_text(
+                                        "Arm for recording: your playing goes to this track and \
+                                         Rec records on it, whichever track is selected. \
+                                         (Dim: nothing is armed, so the selected track plays \
+                                         and records.)",
+                                    )
+                                    .clicked()
+                                {
+                                    arm_clicked = Some(i);
                                 }
                             });
+                            if fader_strip(ui, &mut t.volume_db, &mut t.meter) {
+                                self.shared.send(Command::SetTrackVolume {
+                                    track: t.slot,
+                                    gain: t.gain(),
+                                });
+                            }
                         });
                     });
                 }
@@ -279,16 +303,11 @@ impl DawApp {
                             let row = CELL_H + ui.spacing().item_spacing.y;
                             ui.add_space((SCENES + 1) as f32 * row);
                             ui.add_space(4.0);
-                            r.meter.ui(ui, TRACK_WIDTH);
                             let ch = r.channel();
+                            // Pan where a track's is (returns have no sends).
                             ui.horizontal(|ui| {
-                                if track::volume_box(ui, &mut r.volume_db) {
-                                    self.shared.send(Command::SetTrackVolume {
-                                        track: ch,
-                                        gain: r.gain(),
-                                    });
-                                }
-                                if track::pan_box(ui, &mut r.pan) {
+                                ui.add_space(ui.available_width() - mixer::KNOB_SIZE.x);
+                                if mixer::pan_knob(ui, &mut r.pan) {
                                     self.shared.send(Command::SetTrackPan {
                                         track: ch,
                                         pan: r.pan,
@@ -310,6 +329,12 @@ impl DawApp {
                                 self.shared.send(Command::SetTrackMute {
                                     track: ch,
                                     muted: r.muted,
+                                });
+                            }
+                            if fader_strip(ui, &mut r.volume_db, &mut r.meter) {
+                                self.shared.send(Command::SetTrackVolume {
+                                    track: ch,
+                                    gain: r.gain(),
                                 });
                             }
                         });
@@ -391,6 +416,9 @@ impl DawApp {
         if let Some((i, exclusive)) = solo_clicked {
             self.solo_track(i, exclusive);
         }
+        if let Some(i) = arm_clicked {
+            self.arm_track(i);
+        }
         if let Some(slot) = stop_track {
             self.shared.send(Command::StopClip { track: slot });
         }
@@ -442,13 +470,21 @@ impl DawApp {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(33));
         }
-        ui.add_space(4.0);
-        self.master_meter.ui(ui, SCENE_WIDTH);
+        // Lined up with the tracks' faders: skip their knob row, then "Master"
+        // where their buttons are.
+        ui.add_space(4.0 + mixer::KNOB_SIZE.y + ui.spacing().item_spacing.y);
+        ui.add_sized([SCENE_WIDTH, MIXER_BUTTON.y], egui::Label::new("Master"));
+        ui.horizontal(|ui| {
+            if mixer::fader(ui, &mut self.master_db, vec2(FADER_W, FADER_H)) {
+                self.shared
+                    .send(Command::SetMasterVolume(track::db_to_gain(self.master_db)));
+            }
+            self.master_meter.ui(ui, vec2(METER_W, FADER_H));
+        });
         if track::volume_box(ui, &mut self.master_db) {
             self.shared
                 .send(Command::SetMasterVolume(track::db_to_gain(self.master_db)));
         }
-        ui.weak("Master");
     }
 
     /// The Solo button on `tracks[i]` was toggled. `exclusive` (Ctrl/Cmd held): that
@@ -481,13 +517,19 @@ impl DawApp {
             return;
         }
         let first_empty = |t: &crate::track::TrackUi| t.clips.iter().position(Option::is_none);
-        // The selected slot, or else the first empty slot on the current track.
-        let target = match self.selected_slot() {
-            Some((i, scene)) if self.tracks[i].audio && self.tracks[i].clips[scene].is_some() => {
-                first_empty(&self.tracks[i]).map(|s| (i, s))
+        let armed = self.tracks.iter().position(|t| t.armed);
+        // The selected slot (on the armed track, if one is armed), or else the first
+        // empty slot on the armed / current track. Audio never records over a clip.
+        let target = match (self.selected_slot(), armed) {
+            (Some((i, scene)), _)
+                if self.tracks[i].audio && self.tracks[i].clips[scene].is_some() =>
+            {
+                first_empty(&self.tracks[armed.unwrap_or(i)]).map(|s| (armed.unwrap_or(i), s))
             }
-            Some(sel) => Some(sel),
-            None => first_empty(&self.tracks[self.current]).map(|s| (self.current, s)),
+            (Some((i, scene)), None) => Some((i, scene)),
+            (Some((i, scene)), Some(a)) if i == a => Some((i, scene)),
+            (_, Some(a)) => first_empty(&self.tracks[a]).map(|s| (a, s)),
+            (None, None) => first_empty(&self.tracks[self.current]).map(|s| (self.current, s)),
         };
         let Some((i, scene)) = target else {
             self.clip_message =
@@ -536,8 +578,9 @@ impl DawApp {
                 }
             }
         };
-        // Live notes go to the selected track, so that's the one that must record.
-        if i != self.current {
+        // Live notes go to the armed track, else the selected one: with nothing
+        // armed, select the track being recorded so they go there.
+        if armed.is_none() && i != self.current {
             self.select_track(i);
         }
         let slot = self.tracks[i].slot;
@@ -817,7 +860,8 @@ impl DawApp {
                     let out = self.roll.show(ui, (slot, scene), c, per_bar, playhead);
                     for (note, on) in out.audition {
                         self.shared.send(if on {
-                            Command::NoteOn {
+                            Command::NoteOnTrack {
+                                track: slot,
                                 note,
                                 velocity: 0.8,
                             }
@@ -1079,4 +1123,20 @@ fn note_preview(ui: &mut egui::Ui, clip: &MidiClip, beats_per_bar: u32, playhead
         painter.vline(x(beat), rect.y_range(), Stroke::new(1.5, PLAYING));
         ui.ctx().request_repaint();
     }
+}
+
+/// A volume fader with its meter beside it and the dB (typed or dragged) to the
+/// right. Returns true when `db` changed.
+fn fader_strip(ui: &mut egui::Ui, db: &mut f32, meter: &mut Meter) -> bool {
+    ui.horizontal_top(|ui| {
+        let mut changed = mixer::fader(ui, db, vec2(FADER_W, FADER_H));
+        ui.spacing_mut().item_spacing.x = 3.0;
+        meter.ui(ui, vec2(METER_W, FADER_H));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.vertical(|ui| {
+            changed |= track::volume_box(ui, db);
+        });
+        changed
+    })
+    .inner
 }

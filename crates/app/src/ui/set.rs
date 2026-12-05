@@ -144,6 +144,12 @@ impl DawApp {
         if tracks.is_empty() {
             tracks.push(TrackUi::new(0, &INSTRUMENTS[0]));
         }
+        // Only one track can be armed (a hand-edited set might have more).
+        let mut seen = false;
+        for t in tracks.iter_mut().filter(|t| t.armed) {
+            t.armed = !seen;
+            seen = true;
+        }
         let returns = if p.returns.is_empty() {
             ReturnUi::defaults()
         } else {

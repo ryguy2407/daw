@@ -1159,7 +1159,8 @@ impl DawApp {
                 let out = self.roll.show(ui, key, m, per_bar, playhead);
                 for (note, on) in out.audition {
                     self.shared.send(if on {
-                        Command::NoteOn {
+                        Command::NoteOnTrack {
+                            track: slot,
                             note,
                             velocity: 0.8,
                         }

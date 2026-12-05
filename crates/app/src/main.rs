@@ -7,6 +7,7 @@ mod kits;
 mod knob;
 mod meter;
 mod midi;
+mod mixer;
 mod piano_roll;
 mod platform;
 mod presets;

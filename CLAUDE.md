@@ -198,7 +198,9 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `host::Host` (audio-thread side: `MAX_TRACKS` (16) pre-made track slots, each an optional `Box<dyn Instrument>` +
   smoothed volume/mute, summed into a mono mix; drains `Command`s from `HostShared.commands`
   (crossbeam `ArrayQueue`, multi-producer: UI + MIDI). Track-specific commands carry `track` (slot index);
-  live `NoteOn/NoteOff/Sustain` go to the selected track (`SelectTrack`), and each note-off goes to the track that
+  live `NoteOn/NoteOff/Sustain` go to the selected track (`SelectTrack`; the app sends the armed track, else the
+  selected one), `NoteOnTrack{track, ..}` = audition on a given track (never recorded; piano rolls, Songwriter pads),
+  and each note-off goes to the track that
   got its note-on (`live_notes`), so switching tracks never sticks notes. `set_instrument/set_track_volume/...`
   methods set up a fresh Host before it starts. Per-track `track_peaks`/`track_voices` atomics. Handles sustain
   pedal, sends swapped-out instruments (incl. ones sent to a nonexistent track) and inputs back on
@@ -367,13 +369,19 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   clips (`SCENES` = 8 shown), volume dB, pan, mute, solo (Ctrl-click = exclusive), effects (`fx.rs`: `EffectUi` (info, values,
   enabled, preset) shown under the instrument (`editor_ui` = `instrument_ui` + `effects_ui`), On/Off, preset,
   knobs, ▲▼ ✕, + Effect; commands only sent while a device is open, `set_up` rebuilds the chain; `chain_ui` is
-  shared by tracks and returns, `make_wet` sets "mix" to 100% on returns), sends A/B (`send_box`, dB, off =
+  shared by tracks and returns, `make_wet` sets "mix" to 100% on returns), sends A/B (dB, off =
   `MIN_DB`), `returns.rs` (`ReturnUi`: default A = Reverb Hall, B = Delay Dotted Eighth, fully wet; return
   columns after the tracks with meter/volume/pan/mute; clicking the name sets `editing_return` and the editor
-  shows its chain), `meter.rs` (`Meter`: stereo bars -60..+6 dB falling 24 dB/s (time-based), 1.5 s peak-hold
-  line, latching clip light (>1.0) cleared by click, 0 dB tick, hover text; `is_active` → ~30 fps redraw;
-  used by tracks, returns, master), stereo meter
-  (`read_peaks`, `meter`, `volume_box`, `pan_box` helpers; master volume + meter under the scene column); `set_up` rebuilds it all on a new Host), `ui.rs`
+  shows its chain), `meter.rs` (`Meter`: upright stereo bars on the faders' scale (`mixer::db_to_pos`) falling 24 dB/s (time-based), 1.5 s peak-hold
+  line, latching clip light (>1.0) on top cleared by click, 0 dB tick, hover text; `is_active` → ~30 fps redraw;
+  used by tracks, returns, master), `mixer.rs` (Live-style strip widgets: `fader` (vertical, `TAPER` table:
+  0 dB at 0.8, +6 top, bottom off; Shift fine, double-click 0 dB), `mini_knob`, `pan_knob` (bipolar arc,
+  "25L"), `send_knob` (fader scale up to 0 dB); `db_to_pos`/`pos_to_db` tested). Strip under each track:
+  send knobs + pan knob, [n] activator / S / ● arm, `fader_strip` (fader + meter + dB box); returns: pan,
+  activator, fader; master fader in the scene column. Arm (`TrackUi.armed`, saved as `Track.armed`, one
+  at most, `arm_track`): live playing + Rec go to the armed track whatever is selected (`play_index`,
+  `send_play_target`); none armed = the selected track, its ● shown dim (Live's auto-arm), stereo meter
+  (`read_peaks`, `meter`, `volume_box` helpers; master volume + meter under the scene column); `set_up` rebuilds it all on a new Host), `ui.rs`
   (collapsible device/MIDI/input setup, then the grid, clip panel and selected track's editor) with child
   module `ui/session.rs` (clip grid: track columns of painted clip cells (green = playing + progress, flashing =
   pending), ■ stop per track, scene ▶ column + ■ All; clip panel: add example / load or drop .mid into the

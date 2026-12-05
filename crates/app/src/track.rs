@@ -57,6 +57,9 @@ pub struct TrackUi {
     pub pan: f32,
     pub muted: bool,
     pub solo: bool,
+    /// Record-armed (at most one track): live playing goes here, and Rec records
+    /// here, whichever track is selected.
+    pub armed: bool,
     pub meter: Meter,
     /// The effect chain, in order.
     pub effects: Vec<EffectUi>,
@@ -85,6 +88,7 @@ impl TrackUi {
             pan: 0.0,
             muted: false,
             solo: false,
+            armed: false,
             meter: Meter::default(),
             effects: Vec::new(),
             sends_db: [MIN_DB; MAX_RETURNS],
@@ -610,6 +614,7 @@ impl TrackUi {
             pan: self.pan,
             mute: self.muted,
             solo: self.solo,
+            armed: self.armed,
             sends_db: self.sends_db.to_vec(),
             effects: self.effects.iter().map(EffectUi::to_device).collect(),
             clips,
@@ -659,6 +664,7 @@ impl TrackUi {
         track.pan = t.pan.clamp(-1.0, 1.0);
         track.muted = t.mute;
         track.solo = t.solo;
+        track.armed = t.armed;
         for (send, &db) in track.sends_db.iter_mut().zip(&t.sends_db) {
             *send = db.clamp(MIN_DB, 0.0);
         }
@@ -735,74 +741,6 @@ pub fn volume_box(ui: &mut egui::Ui, db: &mut f32) -> bool {
     r.changed() || r.double_clicked()
 }
 
-/// A send level box: "A -inf" .. "A 0.0", drag to change, double-click for off.
-pub fn send_box(ui: &mut egui::Ui, letter: char, db: &mut f32) -> bool {
-    let r = ui
-        .add(
-            egui::DragValue::new(db)
-                .range(MIN_DB..=0.0)
-                .speed(0.3)
-                .max_decimals(1)
-                .custom_formatter(move |db, _| {
-                    if db <= MIN_DB as f64 {
-                        format!("{letter} off")
-                    } else {
-                        format!("{letter} {db:.0}")
-                    }
-                })
-                .custom_parser(|t| {
-                    let t = t
-                        .trim()
-                        .trim_start_matches(|c: char| c.is_alphabetic())
-                        .trim();
-                    t.trim_end_matches("dB").trim().parse().ok()
-                }),
-        )
-        .on_hover_text(format!(
-            "Send to return {letter} (dB; drag up from off; double-click for off)"
-        ));
-    if r.double_clicked() {
-        *db = MIN_DB;
-    }
-    r.changed() || r.double_clicked()
-}
-
-/// A pan value box: "50L" .. "C" .. "50R" (like Ableton), double-click to centre.
-pub fn pan_box(ui: &mut egui::Ui, pan: &mut f32) -> bool {
-    let r = ui
-        .add(
-            egui::DragValue::new(pan)
-                .range(-1.0..=1.0)
-                .speed(0.01)
-                .custom_formatter(|p, _| {
-                    let n = (p * 50.0).round();
-                    if n == 0.0 {
-                        "C".into()
-                    } else if n < 0.0 {
-                        format!("{}L", -n)
-                    } else {
-                        format!("{n}R")
-                    }
-                })
-                .custom_parser(|text| {
-                    let t = text.trim().to_ascii_uppercase();
-                    if t == "C" {
-                        return Some(0.0);
-                    }
-                    let (num, sign) = match t.strip_suffix('L') {
-                        Some(n) => (n, -1.0),
-                        None => (t.strip_suffix('R').unwrap_or(&t), 1.0),
-                    };
-                    num.trim().parse::<f64>().ok().map(|n| sign * n / 50.0)
-                }),
-        )
-        .on_hover_text("Pan (double-click to centre)");
-    if r.double_clicked() {
-        *pan = 0.0;
-    }
-    r.changed() || r.double_clicked()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,6 +756,7 @@ mod tests {
         t.volume_db = -4.5;
         t.pan = 0.3;
         t.solo = true;
+        t.armed = true;
         t.sends_db = [-10.0, MIN_DB];
         let mut fx = EffectUi::with_preset(effects::find("delay").unwrap(), "Ping-Pong");
         fx.enabled = false;
@@ -859,8 +798,14 @@ mod tests {
         assert_eq!(loaded.values, t.values);
         assert_eq!(loaded.preset, Some(PresetChoice::Factory(1)));
         assert_eq!(
-            (loaded.volume_db, loaded.pan, loaded.solo, loaded.sends_db),
-            (-4.5, 0.3, true, [-10.0, MIN_DB])
+            (
+                loaded.volume_db,
+                loaded.pan,
+                loaded.solo,
+                loaded.armed,
+                loaded.sends_db
+            ),
+            (-4.5, 0.3, true, true, [-10.0, MIN_DB])
         );
         assert_eq!(loaded.effects.len(), 1);
         assert_eq!(loaded.effects[0].to_device(), t.effects[0].to_device());

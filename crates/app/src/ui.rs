@@ -240,7 +240,7 @@ impl DawApp {
         self.output = None;
         self.settle_open_recordings();
         let shared = self.shared.clone();
-        let (tracks, current) = (&self.tracks, self.tracks[self.current].slot);
+        let (tracks, current) = (&self.tracks, self.tracks[self.play_index()].slot);
         let returns = &self.returns;
         let master_gain = track::db_to_gain(self.master_db);
         let result = AudioOutput::start(&dev.device, |sr| {
@@ -452,8 +452,30 @@ impl DawApp {
 
     fn select_track(&mut self, index: usize) {
         self.current = index.min(self.tracks.len() - 1);
+        self.send_play_target();
+    }
+
+    /// The track live playing goes to (and Rec records on): the armed one, else
+    /// the selected one (like Live's auto-arm).
+    fn play_index(&self) -> usize {
+        self.tracks
+            .iter()
+            .position(|t| t.armed)
+            .unwrap_or(self.current)
+    }
+
+    fn send_play_target(&self) {
         self.shared
-            .send(Command::SelectTrack(self.tracks[self.current].slot));
+            .send(Command::SelectTrack(self.tracks[self.play_index()].slot));
+    }
+
+    /// The ● on `tracks[i]` was clicked: arm it (and no other), or disarm it.
+    fn arm_track(&mut self, i: usize) {
+        let arm = !self.tracks[i].armed;
+        for (j, t) in self.tracks.iter_mut().enumerate() {
+            t.armed = arm && j == i;
+        }
+        self.send_play_target();
     }
 
     fn add_track(&mut self) {
@@ -635,7 +657,11 @@ impl eframe::App for DawApp {
                                 label: label(t),
                             })
                             .collect();
-                        let selected = label(&self.tracks[self.current]);
+                        let current = &self.tracks[self.current];
+                        let selected = crate::songwriter::Target {
+                            slot: current.slot,
+                            label: label(current),
+                        };
                         if let Some(made) =
                             self.songwriter.ui(ui, &self.shared, &targets, &selected)
                         {

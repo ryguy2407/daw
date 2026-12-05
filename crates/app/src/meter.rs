@@ -1,5 +1,5 @@
-//! Stereo level meters for the mixer: a bar per side, a peak-hold line, and a clip
-//! light.
+//! Stereo level meters for the mixer: an upright bar per side beside the fader, a
+//! peak-hold line, and a clip light on top.
 //!
 //! The audio thread records the loudest sample since the UI last looked (see
 //! `HostShared::track_peaks`); each frame the UI takes those peaks and resets them.
@@ -12,10 +12,9 @@
 use eframe::egui::{self, Color32, Sense};
 use engine::AtomicF32;
 
-/// Bottom and top of the meter scale (dB). Tracks can go above 0 dB (their volume
-/// reaches +6), so the scale does too.
+/// The bottom of the meter scale (dB). The scale is the faders' (see `mixer`), which
+/// goes up to +6 dB, as a track's volume does.
 const BOTTOM_DB: f32 = -60.0;
-const TOP_DB: f32 = 6.0;
 /// How fast the bar falls back (dB per second).
 const FALL_DB_PER_S: f32 = 24.0;
 /// How long the peak-hold line stays put (seconds) before falling.
@@ -92,21 +91,23 @@ impl Meter {
             .any(|&db| db > BOTTOM_DB)
     }
 
-    /// Draw it `width` wide. Click the clip light to clear it.
-    pub fn ui(&mut self, ui: &mut egui::Ui, width: f32) {
-        const LIGHT: f32 = 7.0;
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 7.0), Sense::click());
+    /// Draw it upright, `size` big: the clip light on top, then a bar per side on
+    /// the faders' scale (so a bar lines up with a fader cap at the same level).
+    /// Click it to clear the clip light.
+    pub fn ui(&mut self, ui: &mut egui::Ui, size: egui::Vec2) {
+        const LIGHT: f32 = 6.0;
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let painter = ui.painter_at(rect);
+        let light = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + LIGHT));
+        // The bars' travel matches a fader's the same height (its cap is inset 4.5 px).
         let bars =
-            egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x - LIGHT - 2.0, rect.max.y));
-        let light = egui::Rect::from_min_max(egui::pos2(rect.max.x - LIGHT, rect.min.y), rect.max);
+            egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.min.y + LIGHT + 2.0), rect.max);
+        let (top, bottom) = (rect.top() + 4.5, rect.bottom() - 4.5);
+        let y_at = |db: f32| bottom - (bottom - top) * crate::mixer::db_to_pos(db);
         painter.rect_filled(bars, 2.0, ui.visuals().extreme_bg_color);
-        let x_at = |db: f32| {
-            let n = ((db - BOTTOM_DB) / (TOP_DB - BOTTOM_DB)).clamp(0.0, 1.0);
-            bars.left() + bars.width() * n
-        };
+        let w = (bars.width() - 1.0) / 2.0;
         for side in 0..2 {
-            let top = bars.top() + side as f32 * 4.0;
+            let left = bars.left() + side as f32 * (w + 1.0);
             let db = self.level[side];
             if db > BOTTOM_DB {
                 let colour = if db > 0.0 {
@@ -116,27 +117,28 @@ impl Meter {
                 } else {
                     GREEN
                 };
+                let y = y_at(db).max(bars.top());
                 let bar = egui::Rect::from_min_max(
-                    egui::pos2(bars.left(), top),
-                    egui::pos2(x_at(db), top + 3.0),
+                    egui::pos2(left, y),
+                    egui::pos2(left + w, bars.bottom()),
                 );
                 painter.rect_filled(bar, 1.0, colour);
             }
             if self.hold[side] > BOTTOM_DB {
-                let x = x_at(self.hold[side]);
+                let y = y_at(self.hold[side]).max(bars.top() + 1.0);
                 let line = egui::Rect::from_min_max(
-                    egui::pos2(x - 1.0, top),
-                    egui::pos2(x + 1.0, top + 3.0),
+                    egui::pos2(left, y - 1.0),
+                    egui::pos2(left + w, y + 1.0),
                 );
                 painter.rect_filled(line, 0.0, Color32::from_gray(220));
             }
         }
         // A faint tick at 0 dB: above it is louder than the original sound.
-        let zero = x_at(0.0);
+        let zero = y_at(0.0);
         painter.line_segment(
             [
-                egui::pos2(zero, bars.top()),
-                egui::pos2(zero, bars.bottom()),
+                egui::pos2(bars.left(), zero),
+                egui::pos2(bars.right(), zero),
             ],
             egui::Stroke::new(1.0, Color32::from_gray(110)),
         );

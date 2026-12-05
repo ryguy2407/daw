@@ -49,6 +49,13 @@ pub enum Command {
     NoteOff {
         note: u8,
     },
+    /// A note on a particular track, for auditioning (pressing a note in the piano
+    /// roll, a chord pad): never recorded. End it with an ordinary `NoteOff`.
+    NoteOnTrack {
+        track: usize,
+        note: u8,
+        velocity: f32,
+    },
     /// Sustain pedal down (true) or up (false). While down, released notes keep
     /// sounding until the pedal comes up.
     Sustain(bool),
@@ -864,20 +871,27 @@ impl Host {
         {
             rec.note_on(note, velocity, beat);
         }
+        self.note_on_track(self.selected, note, velocity);
+    }
+
+    /// Start a live note on `track` (remembered, so its note-off finds it).
+    fn note_on_track(&mut self, track: usize, note: u8, velocity: f32) {
+        if track >= MAX_TRACKS {
+            return;
+        }
         let n = note as usize & 127;
         // Already held on another track (e.g. selected a new track mid-note, then hit
         // the same key again): release it there first.
         let old = self.live_notes[n];
         if old != NO_TRACK
-            && old as usize != self.selected
+            && old as usize != track
             && let Some(inst) = self.instrument(old as usize)
         {
             inst.note_off(note);
         }
         self.sustained[n] = false;
-        self.live_notes[n] = self.selected as u8;
-        let selected = self.selected;
-        if let Some(inst) = self.instrument(selected) {
+        self.live_notes[n] = track as u8;
+        if let Some(inst) = self.instrument(track) {
             inst.note_on(note, velocity);
         }
     }
@@ -934,6 +948,11 @@ impl Host {
         {
             match cmd {
                 Command::NoteOn { note, velocity } => self.live_note_on(note, velocity),
+                Command::NoteOnTrack {
+                    track,
+                    note,
+                    velocity,
+                } => self.note_on_track(track, note, velocity),
                 Command::NoteOff { note } => {
                     // Recorded notes end when the key comes up, even if the sustain
                     // pedal keeps them sounding.
@@ -1763,6 +1782,37 @@ mod tests {
             note,
             velocity: 1.0,
         });
+    }
+
+    #[test]
+    fn auditions_play_on_their_own_track() {
+        let shared = HostShared::new();
+        let mut host = Host::new(dummy(), shared.clone(), 48_000.0);
+        host.set_instrument(1, dummy());
+        host.set_track_pan(0, -1.0); // track 0 hard left, track 1 centre
+        host.snap_volumes();
+        // Live playing goes to track 0 (selected); the audition to track 1.
+        shared.send(Command::NoteOnTrack {
+            track: 1,
+            note: 64,
+            velocity: 1.0,
+        });
+        let mut buf = [0.0f32; 2 * 64];
+        host.process(&mut buf, 2);
+        assert!((buf[127] - 0.5).abs() < 1e-5, "right side: track 1 sounds");
+        // Its note-off finds it there, even with another track selected.
+        shared.send(Command::SelectTrack(0));
+        shared.send(Command::NoteOff { note: 64 });
+        host.process(&mut buf, 2);
+        assert!(buf.iter().all(|&s| s == 0.0));
+        // A track that doesn't exist is ignored.
+        shared.send(Command::NoteOnTrack {
+            track: 99,
+            note: 60,
+            velocity: 1.0,
+        });
+        host.process(&mut buf, 2);
+        assert!(buf.iter().all(|&s| s == 0.0));
     }
 
     #[test]
