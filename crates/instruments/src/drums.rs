@@ -463,6 +463,29 @@ const PRESETS: &[Preset] = &[
             ("crash_decay", 3000.0),
         ],
     },
+    // Late-70s bedroom recording: towel on the snare, felt on the kick, dark
+    // cymbals; dry, short and soft-edged.
+    Preset {
+        name: "Bedroom Pop",
+        values: &[
+            ("kick_tune", 56.0),
+            ("kick_decay", 220.0),
+            ("kick_click", 0.1),
+            ("snare_tune", 190.0),
+            ("snare_decay", 110.0),
+            ("snare_wires", 0.3),
+            ("tom_tune", 110.0),
+            ("tom_decay", 380.0),
+            ("hat_tone", 0.2),
+            ("hat_open", 350.0),
+            ("hat_level", -3.0),
+            ("crash_decay", 1800.0),
+            ("ride_decay", 2200.0),
+            ("cymbal_tone", 0.2),
+            ("cymbal_level", -4.0),
+            ("dynamics", 0.6),
+        ],
+    },
 ];
 
 /// The Drummer's presets: a kit sound and a groove together.
@@ -541,6 +564,34 @@ const DRUMMER_PRESETS: &[Preset] = &[
             ("tom_tune", 150.0),
             ("cymbal_tone", 0.3),
             ("ride_decay", 3500.0),
+        ],
+    },
+    // Lazy straight 8ths with a little swing and a loose feel, hardly any fills,
+    // on the dampened bedroom kit.
+    Preset {
+        name: "Bedroom Pop",
+        values: &[
+            ("density", 0.45),
+            ("complexity", 0.15),
+            ("fills", 0.15),
+            ("humanize", 0.75),
+            ("swing", 0.2),
+            ("kick_tune", 56.0),
+            ("kick_decay", 220.0),
+            ("kick_click", 0.1),
+            ("snare_tune", 190.0),
+            ("snare_decay", 110.0),
+            ("snare_wires", 0.3),
+            ("tom_tune", 110.0),
+            ("tom_decay", 380.0),
+            ("hat_tone", 0.2),
+            ("hat_open", 350.0),
+            ("hat_level", -3.0),
+            ("crash_decay", 1800.0),
+            ("ride_decay", 2200.0),
+            ("cymbal_tone", 0.2),
+            ("cymbal_level", -4.0),
+            ("dynamics", 0.6),
         ],
     },
 ];

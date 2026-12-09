@@ -1,0 +1,12 @@
+Bedroom Tape drum kit
+
+Made from AVL Drumkits "Red Zeppelin" and "Black Pearl" by Glen MacArthur
+(https://www.bandshed.net/avldrumkits/), licensed under Creative Commons
+Attribution-ShareAlike 3.0 Unported (https://creativecommons.org/licenses/by-sa/3.0/).
+
+Changes: samples slowed by 3%, equalised, low-passed, shortened (dampened
+decays), saturated, and remapped to General MIDI in a new SFZ file. These
+modified samples are shared under the same CC-BY-SA 3.0 licence.
+
+Per the original author, music you make with the kit needs no attribution;
+the licence applies to the samples and the SFZ file themselves.

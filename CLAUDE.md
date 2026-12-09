@@ -322,7 +322,7 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   (12 jittered log-spaced modes, wash + burst noise, high cut darkening as it rings). Per-hit Variation
   (level/contact/pitch jitter), Dynamics curve, per-piece balance consts (`KICK_GAIN`…), group levels
   ramped per block, `OUT_GAIN` 0.22 (beat peaks ≈ -3 dBFS). Only active pieces are rendered. Presets Studio
-  Rock, Big Room, Tight & Dry, Vintage 60s, Jazz. **Drummer** (`DRUMMER_INFO`, `Drums::new(sr, true)`):
+  Rock, Big Room, Tight & Dry, Vintage 60s, Jazz, Bedroom Pop (dampened, dark). **Drummer** (`DRUMMER_INFO`, `Drums::new(sr, true)`):
   params = `KIT` (21) + `GROOVE_PARAMS` (style, density, complexity, fills, humanize, swing, keep_time,
   take; ids 21..28) joined by a `const fn`; plays `groove::generate` bars itself while `playing &&
   !has_clips` (decided 2026-12, user: once a Drummer track has clips they're in charge, so stopping a
@@ -330,10 +330,14 @@ filter, distortion/bitcrush + `render effect` ✅ (3) delay + reverb, tempo sync
   `done_until` so block edges never double/miss; hits at their nearest sample; bar cached, regenerated
   when a beat dial changes; 4/4 from beat 0, nothing at negative beats); `make_clip(values)` = 8 bars
   (`CLIP_BARS`) as a `MidiClip` "Drummer". Presets Rock Steady, Driving Rock, Half-Time Ballad, Pop
-  Groove, Ride Rock. `InstrumentInfo.make_clip: Option<fn(&[f32]) -> MidiClip>` (`plays_itself()`).
+  Groove, Ride Rock, Bedroom Pop (lazy swung 8ths on the dampened kit). `InstrumentInfo.make_clip: Option<fn(&[f32]) -> MidiClip>` (`plays_itself()`).
   `InstrumentInfo.xy_pad: Option<XyPad{x, y (param keys), x_ends, y_ends (labels), beside (keys of knobs
   shown next to it)}>` (test: keys exist, no repeats); Drummer: density × complexity, beside = the other
   beat dials.
+  Free sampled kits: `tools/kits/bedroom_tape.sh [kits dir]` downloads AVL Drumkits Red Zeppelin + Black
+  Pearl (CC-BY-SA 3.0, bandshed.net) into the kits folder and builds "Bedroom Tape" from them (ffmpeg: slowed
+  3 %, EQ, low-pass, shortened decays, tanh; SFZ by `bedroom_tape_sfz.py`, `<global> volume=7`); samples
+  are never committed.
   Sampled kits: `sfz` (pub, parser: `<control>` default_path/note_offset, `<global>/<master>/<group>/
   <region>` inheritance, `#define`, `#include`, comments, values with spaces; sample, key/lokey/hikey/
   pitch_keycenter/pitch_keytrack, lovel/hivel, seq_length/seq_position, lorand/hirand, group/off_by/
